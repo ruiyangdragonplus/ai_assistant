@@ -116,7 +116,9 @@
       .concat([blocked ? el("button", { cls: "btn sm", type: "button", text: "去档案页", onclick: function () { X.show("archive"); } }) : ok]));
   }
 
-  function drawRun(run) {
+  // 画一条运行记录：步骤、状态、哪一步要确认和原因、几个按钮。别的页面也用它（生成的页面上的触发）。
+  // 按钮点了调 onAct(动作)：confirm 确认、retry 重做这一步、skip 跳过这一步、cancel 终止。
+  function card(run, onAct) {
     var head = el("div", { cls: "x-cm-title" }, [
       el("span", { text: run.op || "计划：" + (run.ops || []).join(" → ") }),
       el("span", { cls: "x-cm-state x-cm-" + run.status, text: STATE[run.status] || run.status })
@@ -135,13 +137,17 @@
     });
     var btns = [];
     var b = function (text, fn, cls) { btns.push(el("button", { cls: cls || "btn sm", type: "button", text: text, onclick: fn })); };
-    if (run.status === "preview") b("确认并执行", function () { act("confirm"); }, "btn");
-    if (run.status === "waiting_confirm") b("确认这一步", function () { act("confirm"); }, "btn");
-    if (run.status === "failed") b("重做这一步", function () { act("retry"); });
-    if (run.status === "failed" || run.status === "waiting_confirm") b("跳过这一步", function () { act("skip"); });
-    if (run.status !== "done" && run.status !== "cancelled") b("终止", function () { act("cancel", "已终止"); }, "btn sm ghost");
-    return el("div", { cls: "x-cm-card" }, [head, run.text ? el("div", { cls: "x-note", text: "原话：" + run.text }) : null]
+    if (run.status === "preview") b("确认并执行", function () { onAct("confirm"); }, "btn");
+    if (run.status === "waiting_confirm") b("确认这一步", function () { onAct("confirm"); }, "btn");
+    if (run.status === "failed") b("重做这一步", function () { onAct("retry"); });
+    if (run.status === "failed" || run.status === "waiting_confirm") b("跳过这一步", function () { onAct("skip"); });
+    if (run.status !== "done" && run.status !== "cancelled") b("终止", function () { onAct("cancel"); }, "btn sm ghost");
+    return el("div", { cls: "x-cm-card" }, [head, run.text ? el("div", { cls: "x-note", text: (run.src === "button" ? "来自：" : "原话：") + run.text }) : null]
       .concat(steps).concat([el("div", { cls: "x-cm-btns" }, btns)]));
+  }
+
+  function drawRun(run) {
+    return card(run, function (a) { act(a, a === "cancel" ? "已终止" : ""); });
   }
 
   function drawMain() {
@@ -201,6 +207,6 @@
     if (!editing()) load().then(poll);
   }
 
-  X.command = { say: say };
+  X.command = { say: say, card: card, live: LIVE };
   X.view("command", "指令", "›", render);
 })();

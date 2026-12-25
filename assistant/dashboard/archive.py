@@ -61,6 +61,8 @@ def _roles(v):
 
 
 JOB_KINDS = ("daily", "release", "submit")       # 日常、发布、提审。后两种每次触发都要确认
+PARAM_TYPES = ("text", "bool", "choice", "other")  # 构建参数的类型：文字、是否、选项、其他（表单里改不了）
+PARAM_CHOICES_MAX = 50
 
 
 def _jobs(v):
@@ -73,6 +75,19 @@ def _jobs(v):
             return f"「{name}」的默认参数要填键值表"
         if not isinstance(j.get("kind", ""), str):
             return f"「{name}」的性质要填文字"
+        defs = j.get("param_defs")
+        if defs is None:                 # 参数定义是可选的：没有它的登记和以前一样
+            continue
+        if not isinstance(defs, dict):
+            return f"「{name}」的参数定义要填键值表"
+        for pn, d in defs.items():
+            if pn not in (j.get("params") or {}):
+                return f"「{name}」的参数定义里有一项默认参数里没有：{pn}"
+            if not isinstance(d, dict) or d.get("type") not in PARAM_TYPES:
+                return f"「{name}」参数「{pn}」的类型只能是：" + "、".join(PARAM_TYPES)
+            ch = d.get("choices", [])
+            if not isinstance(ch, list) or len(ch) > PARAM_CHOICES_MAX or not all(isinstance(c, str) for c in ch):
+                return f"「{name}」参数「{pn}」的可选项要填文字的清单，最多 {PARAM_CHOICES_MAX} 个"
     return None
 
 

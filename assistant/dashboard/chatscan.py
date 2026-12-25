@@ -89,7 +89,8 @@ def _page_decl(a, env):
         raise Refuse("页面没有开启。到档案页打开以后才能保留页面")
     rec = _scan_rec(a["scan"])
     decl, err = pages.make(rec, a["title"], a.get("icon") or "", {"project": a.get("project") or "", "match": a.get("match") or ""},
-                           a.get("group_by") or "project", a.get("note") or "", env.get("chat") or "")
+                           a.get("group_by") or "project", a.get("note") or "", env.get("chat") or "",
+                           actions=a.get("actions") == "on")
     if err:
         raise Refuse(err)
     if pages.full():
@@ -109,7 +110,11 @@ def _page_card(a, env):
              ("，按项目分组" if table["group_by"] == "project" else "，不分组") + "）" + ("；一段说明" if note else "")]
     if note:
         lines.append("说明：" + note)
-    lines.append("保留以后左侧多一个标签。页面只能看，不能触发构建；不合适可以在页面上删掉")
+    if pages.has_block(decl, "actions"):
+        lines.append("页面上会有触发构建的按钮，只对登记过的任务。点了先出预览，确认以后才执行")
+        lines.append("保留以后左侧多一个标签。不合适可以在页面上删掉")
+    else:
+        lines.append("保留以后左侧多一个标签。页面只能看，不能触发构建；不合适可以在页面上删掉")
     return {"title": "保留页面：" + decl["title"], "lines": lines, "button": "保留"}
 
 
@@ -185,11 +190,12 @@ register("scan", "扫描", "只读地看一个外部系统里有哪些对象（�
              {"name": "folders", "kind": "text", "label": "文件夹路径", "max": 500}, _MATCH], _scan)
 register("page_list", "看页面", "列出已经保留的页面。", [], _page_list)
 register("page_save", "保留页面", "把一次扫描的结果保留成一个只读的页面，左侧多一个标签。scan 用「扫描」结果里第一条的编号。"
-         "project、match 用来只放一部分对象；不给就全放。", [
+         "project、match 用来只放一部分对象；不给就全放。actions 填 on 时页面上有触发构建的按钮，使用者没说要就不要填。", [
              _SCAN, {"name": "title", "kind": "text", "label": "标题", "required": True, "max": pages.TITLE_MAX},
              {"name": "icon", "kind": "text", "label": "图标（一个字符）", "max": 1}, _PROJECT, _MATCH,
              {"name": "group_by", "kind": "choice", "label": "分组", "choices": sorted(pages.GROUPS)},
-             {"name": "note", "kind": "text", "label": "说明", "max": pages.NOTE_MAX}],
+             {"name": "note", "kind": "text", "label": "说明", "max": pages.NOTE_MAX},
+             {"name": "actions", "kind": "choice", "label": "要不要触发按钮", "choices": ["off", "on"]}],
          _page_save, writes=True, preview=_page_card)
 register("archive_add", "登记到档案", "把一次扫描里的构建任务登记进一个项目的档案，登记以后标准操作才有任务可选。"
          "不给 match 时登记自动归到这个项目的那些；给了 match 就登记名字包含它的。kind 是性质，使用者没说就不要填。", [

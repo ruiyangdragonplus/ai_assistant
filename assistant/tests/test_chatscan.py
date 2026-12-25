@@ -185,7 +185,8 @@ class TestArchiveAdd(Base):
         self.assertEqual((r["ok"], r["msg"]), (True, "登记了 2 个"))
         self.assertEqual(self.jobs(), {
             "老的叫法": {"url": BASE + "/job/old", "kind": "daily"},
-            "demo-daily": {"url": BASE + "/job/apps/job/demo-daily", "params": {"BRANCH": "main", "CLEAN": False}},
+            "demo-daily": {"url": BASE + "/job/apps/job/demo-daily", "params": {"BRANCH": "main", "CLEAN": False},
+                           "param_defs": {"BRANCH": {"type": "text", "choices": []}, "CLEAN": {"type": "bool", "choices": []}}},
             "demo-release": {"url": BASE + "/job/apps/job/demo-release", "params": {}}})
         self.assertEqual(self.jobs(Q), {})
         ev = [e for e in oplog.load() if e["ev"] == "config"][-1]

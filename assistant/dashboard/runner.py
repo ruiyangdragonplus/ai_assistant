@@ -5,6 +5,7 @@
 - 永远确认的判断写死在 must_confirm() 里，是安全底线：声明把确认方式写成「不用确认」也绕不过去，项目只能追加不能减少。
 - 一次运行存在数据目录 runs/<编号>.json。某一步失败就停在那里，等使用者选：重做、跳过、终止。
 """
+import copy
 import os
 import re
 import secrets
@@ -24,6 +25,8 @@ SAFE_JOB_KIND = "daily"                         # 只有登记成日常的构建
 WAIT_DEFAULT_MIN, WAIT_MAX_MIN = 60, 600
 TICKET_ACTIONS = ("transition", "comment", "assign")
 MSG_LEN = 300
+PARAM_TEXT_MAX = 500
+SRCS = ("text", "button")                       # 一次运行是从哪开始的：打字说的，还是页面上点的
 _ID_RE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{4}$")
 
 _mu = threading.RLock()
@@ -101,6 +104,21 @@ def _dep(ctx, name, what):
     return fn if callable(fn) else (lambda *a, **k: (False, f"{what}还没有接上，这一步没有执行"))
 
 
+def param_problem(definition, value):
+    """一个构建参数的值合不合档案里的定义。合规返回空串；没有定义时不查。"""
+    if not isinstance(definition, dict):
+        return ""
+    kind = definition.get("type")
+    if kind == "bool":
+        return "" if isinstance(value, bool) else "要填是或否"
+    if kind == "choice":
+        opts = [str(c) for c in definition.get("choices") or []]
+        return "" if isinstance(value, str) and value in opts else "只能是：" + "、".join(opts[:20])
+    if kind == "text":
+        return "" if isinstance(value, str) and len(value) <= PARAM_TEXT_MAX else f"要填文字，最多 {PARAM_TEXT_MAX} 个字"
+    return "不能在这里改"
+
+
 def _x_jenkins_build(w, ctx):
     j = _job(ctx["project"], w.get("job"))
     if j is None:
@@ -109,6 +127,11 @@ def _x_jenkins_build(w, ctx):
     unknown = sorted(set(extra) - set(params))
     if unknown:                                             # 只能改登记过的参数，不能塞新的
         return _fail("这些参数档案里没有登记：" + "、".join(unknown))
+    defs = j.get("param_defs") if isinstance(j.get("param_defs"), dict) else {}
+    for name, value in extra.items():                       # 值也要对得上档案里的定义；没有定义的老登记不查
+        why = param_problem(defs.get(name), value)
+        if why:
+            return _fail(f"参数「{name}」{why}，没有触发")
     params.update(extra)
     r = _result(_dep(ctx, "jenkins_build", "触发构建")(j["url"], params))
     r["out"] = dict(r["out"], job=str(w.get("job")), url=j["url"])
@@ -214,13 +237,18 @@ def _log(ev, rec, **more):
         extend.note_error("runner:oplog", ex)
 
 
-def create(project, parts, text=""):
-    """建一条运行记录，什么都还不执行。parts 是 [(声明, 参数表)]：一项是一个标准操作，多项是一个计划。"""
+def create(project, parts, text="", step_with=None, src="text"):
+    """建一条运行记录，什么都还不执行。parts 是 [(声明, 参数表)]：一项是一个标准操作，多项是一个计划。
+    step_with 是 {执行器的名字: {键: 值}}：把这些键并进这一种步骤的参数里（页面的表单用它带构建参数）。
+    并进去的是数据：在占位符填完以后才并，里面的花括号不会被展开。src 记这次运行是从哪开始的。"""
     steps, levels = [], []
     for decl, params in parts:
         level = opcatalog.level_for(decl, project)          # 在这个项目里升过级的：按升级后的算
         levels.append(level)
         for s in opcatalog.render(decl, params):
+            extra = (step_with or {}).get(s["run"]) if isinstance(step_with, dict) else None
+            if isinstance(extra, dict):
+                s = dict(s, **{"with": dict(s["with"], **copy.deepcopy(extra))})
             steps.append(dict(s, op=decl["name"], level=level, status="pending", confirmed=False,
                               must_confirm=must_confirm(s, decl["name"], project), writes=writes(s, project),
                               out={}, msg="", started_ts=0, ended_ts=0))
@@ -229,6 +257,7 @@ def create(project, parts, text=""):
     rec = {"id": rid, "project": str(project or ""), "op": parts[0][0]["name"] if len(parts) == 1 else "",
            "ops": [d["name"] for d, _ in parts], "text": str(text or "")[:500], "created_ts": now, "updated_ts": now,
            "status": "preview", "auto": all(lv == "auto" for lv in levels), "started": False,
+           "src": src if src in SRCS else "text",
            "params": [p for _, p in parts], "steps": steps, "cursor": 0}
     return _save(rec)
 
@@ -250,7 +279,7 @@ def _advance(rec, deps):
         rec["started"] = True
     if not rec.get("logged"):
         rec["logged"] = True
-        _log("open", rec, title=rec["text"] or rec["op"], who="assistant", rung=4 if rec["auto"] else 2, src="text")
+        _log("open", rec, title=rec["text"] or rec["op"], who="assistant", rung=4 if rec["auto"] else 2, src=rec.get("src") or "text")
     while rec["cursor"] < len(rec["steps"]):
         step = rec["steps"][rec["cursor"]]
         why = _needs_confirm(step, rec)
@@ -313,7 +342,7 @@ def confirm(rid, deps=None):
             rec["started"] = True
             if not rec.get("logged"):
                 rec["logged"] = True
-                _log("open", rec, title=rec["text"] or rec["op"], who="assistant", rung=2, src="text")
+                _log("open", rec, title=rec["text"] or rec["op"], who="assistant", rung=2, src=rec.get("src") or "text")
             _log("intervene", rec, by="confirm_start", src="button")
         elif rec["status"] == "waiting_confirm":
             rec["steps"][rec["cursor"]]["confirmed"] = True
@@ -364,7 +393,7 @@ def cancel(rid):
 
 def view(rec):
     out = {k: rec.get(k) for k in ("id", "project", "op", "ops", "text", "created_ts", "updated_ts", "status", "auto",
-                                    "started", "cursor")}
+                                    "started", "cursor", "src")}
     out["steps"] = [{k: s.get(k) for k in ("run", "label", "op", "status", "must_confirm", "confirmed", "writes", "msg")}
                     for s in rec["steps"]]
     return out

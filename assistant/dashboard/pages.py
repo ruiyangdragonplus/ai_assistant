@@ -1,4 +1,8 @@
-"""生成的页面：对话里扫描以后保留下来的一页，左侧多一个标签。这一版的页面只能看。
+"""生成的页面：对话里扫描以后保留下来的一页，左侧多一个标签。默认只能看；打开「允许触发」以后，
+登记过的任务旁边有触发按钮。
+
+- 页面上的按钮不直接调来源。点按钮等于用操作目录里的一个标准操作开始一次运行：这里只把运行记录建到预览，
+  确认、执行都走运行器已有的那一套，它的确认规则（发布类每次确认、只认档案里登记的任务和参数）原样生效。
 
 - 一个页面是一份声明（数据，不含代码），存在数据目录 pages/<编号>.json。仓库里不放任何页面。
 - 声明里存对象清单和要画哪几块；对象现在的状态不存，每次打开页面时现取。
@@ -14,14 +18,19 @@ import re
 import secrets
 import time
 
+import command
 import conf
 import connect
 import extend
+import opcatalog
+import runner
 import store
 
 OFF_MSG = "页面没有开启"
 DIR_NAME = "pages"
-BLOCKS = ("summary", "objects", "links", "note")
+BLOCKS = ("summary", "objects", "links", "note", "actions", "form")
+ONCE = ("actions", "form")              # 这两种块各自最多一个。actions：登记过的对象旁边有触发按钮；form：触发前可以改参数
+JOB_KIND_NAMES = {"daily": "日常", "release": "发布", "submit": "提审"}
 COLUMNS = ("name", "state", "when", "link", "path")
 DEFAULT_COLUMNS = ["name", "state", "when", "link"]
 GROUPS = ("project", "none")
@@ -94,7 +103,7 @@ def _pick(objects, select):
     return [o for o in objects if (not project or o.get("project") == project) and (not match or match in str(o.get("name") or "").lower())]
 
 
-def make(scan, title, icon="", select=None, group_by="project", note="", chat_id="", now=None):
+def make(scan, title, icon="", select=None, group_by="project", note="", chat_id="", now=None, actions=False):
     """从一次存下的扫描结果拼出页面声明。对象来自扫描结果，不来自模型。返回 (声明, 不合规的原因)。"""
     if not isinstance(scan, dict) or not isinstance(scan.get("objects"), list):
         return None, "这次扫描的结果已经不在了"
@@ -107,6 +116,8 @@ def make(scan, title, icon="", select=None, group_by="project", note="", chat_id
     blocks = [{"type": "summary"}, {"type": "objects", "columns": list(DEFAULT_COLUMNS), "group_by": group_by or "project"}]
     if str(note or "").strip():
         blocks.append({"type": "note", "text": str(note).strip()})
+    if actions:
+        blocks += [{"type": "actions"}, {"type": "form"}]
     decl = {"id": "p" + time.strftime("%Y%m%d-%H%M%S", time.localtime(now)) + "-" + secrets.token_hex(2),
             "title": str(title or "").strip(), "icon": str(icon or "").strip(), "source": {"kind": scan.get("kind"), "scope": scan.get("scope") or {}},
             "select": select, "objects": objects, "blocks": blocks, "chat": str(chat_id or ""), "created": now, "updated": now}
@@ -156,6 +167,12 @@ def problem(decl):
         return "页面里一块都没有"
     if len(blocks) > BLOCKS_MAX:
         return f"块太多，最多 {BLOCKS_MAX} 个"
+    kinds = [b.get("type") if isinstance(b, dict) else None for b in blocks]
+    for t in ONCE:
+        if kinds.count(t) > 1:
+            return f"「{t}」这种块只能有一个"
+    if "form" in kinds and "actions" not in kinds:
+        return "有参数表单就得有触发按钮：form 块不能单独出现"
     for b in blocks:
         t = b.get("type") if isinstance(b, dict) else None
         if t not in BLOCKS:
@@ -316,6 +333,183 @@ def rescan(pid, deps=None):
     return decl, note
 
 
+# ---------- 触发：能不能、表单、开始一次运行 ----------
+
+def has_block(decl, kind):
+    return any(isinstance(b, dict) and b.get("type") == kind for b in decl.get("blocks") or [])
+
+
+def set_actions(pid, on):
+    """打开或关掉这个页面上的触发按钮（就是加上或去掉 actions、form 两块）。返回 (声明, 原因)。"""
+    decl = get(pid)
+    if not decl:
+        return None, "没有这个页面"
+    decl["blocks"] = [b for b in decl["blocks"] if b.get("type") not in ONCE]
+    if on:
+        decl["blocks"] += [{"type": "actions"}, {"type": "form"}]
+    ok, msg = save(decl)
+    return (decl, "") if ok else (None, msg)
+
+
+def _source(decl):
+    src = connect.SOURCES.get(decl["source"]["kind"]) or {}
+    arch = src.get("archive") or {}
+    try:
+        acts = src["actions"]() if callable(src.get("actions")) else []
+    except Exception as ex:
+        extend.note_error("pages:actions", ex)
+        acts = []
+    return arch, str((acts[0] if acts else {}).get("executor") or "")
+
+
+def find_op(project, arch, executor):
+    """触发用哪个标准操作：第一步的执行器是这个来源的触发动作，并且只有一个参数、它的来源是档案里的那张表。
+    按长相找，不认名字；有不止一个时取名字排在最前面的。"""
+    if not arch.get("key") or not executor:
+        return None
+    want = opcatalog.FROM_PREFIX + arch["key"]
+    for d in opcatalog.load_all():                       # 已经按名字排好
+        if opcatalog.fits(d, project) and d["steps"][0]["run"] == executor and len(d["params"]) == 1 \
+                and d["params"][0].get("from") == want:
+            return d
+    return None
+
+
+def _form(entry):
+    """表单项：档案里这个任务的每个参数。类型取参数定义里的；没有定义的按默认值猜；改不了的不放进表单。"""
+    defs = entry.get("param_defs") if isinstance(entry.get("param_defs"), dict) else {}
+    out = []
+    for name, default in (entry.get("params") or {}).items():
+        d = defs.get(name) if isinstance(defs.get(name), dict) else None
+        kind = d.get("type") if d else ("bool" if isinstance(default, bool) else "text")
+        if kind not in ("text", "bool", "choice"):
+            continue
+        out.append({"name": name, "type": kind, "default": default, "choices": [str(c) for c in (d or {}).get("choices") or []],
+                    "defined": bool(d)})
+    return out
+
+
+def _open_runs(op_name):
+    """还没结束的运行：{(项目, 档案里的叫法): 运行记录}。从指令页开始的也算。"""
+    out = {}
+    for r in runner.list_all():
+        if r["status"] in runner.FINAL or r.get("op") != op_name:
+            continue
+        for p in r.get("params") or []:
+            for v in (p or {}).values():
+                out.setdefault((r["project"], str(v)), r)
+    return out
+
+
+def actions(decl):
+    """每个对象现在能不能触发：{对象标识: {can, why, register, job, kind, confirm, form, run}}。"""
+    arch, executor = _source(decl)
+    cmd_on = command.enabled()
+    with_form = has_block(decl, "form")
+    out, cache = {}, {}
+    for o in decl["objects"]:
+        info = {"can": False, "why": "", "register": False, "job": "", "kind": "", "confirm": False, "form": [], "run": None}
+        out[o["id"]] = info
+        project = o.get("project") or ""
+        if not cmd_on:
+            info["why"] = "指令没有开启"
+        elif o.get("gone"):
+            info["why"] = "来源里已经没有这个任务"
+        elif not project:
+            info["why"] = "留在全局的对象不能触发，先改所属项目"
+        elif not arch.get("key"):
+            info["why"] = "这种来源的对象不能触发"
+        else:
+            if project not in cache:
+                jobs = conf.get(arch["key"], project=project) or {}
+                op = find_op(project, arch, executor)
+                cache[project] = (jobs, {str(j.get("url") or "").rstrip("/"): n for n, j in jobs.items() if isinstance(j, dict)}, op,
+                                  _open_runs(op["name"]) if op else {})
+            jobs, by_url, op, runs = cache[project]
+            name = by_url.get(o["url"].rstrip("/"))
+            if not name:
+                info.update(why="还没有登记到这个项目的档案", register=True)
+                continue
+            entry = jobs[name]
+            kind = str(entry.get("kind") or "")
+            info.update(job=name, kind=JOB_KIND_NAMES.get(kind, "没有填，按发布类对待"), confirm=kind != runner.SAFE_JOB_KIND,
+                        form=_form(entry) if with_form else [])
+            if not op:
+                info["why"] = "操作目录里没有触发构建的操作"
+            elif (project, name) in runs:
+                info.update(why="这个任务有一次运行还没有结束", run=runner.view(runs[(project, name)]))
+            else:
+                info["can"] = True
+    return out
+
+
+def start_run(pid, object_id, params=None):
+    """从页面上开始一次运行：只建到预览，不确认、不执行。返回 (运行记录, 不能开始的原因)。"""
+    if not command.enabled():
+        return None, command.OFF_MSG
+    decl = get(pid)
+    if not decl:
+        return None, "没有这个页面"
+    if not has_block(decl, "actions"):
+        return None, "这个页面没有打开「允许触发」"
+    o = next((x for x in decl["objects"] if x["id"] == object_id), None)
+    if not o:
+        return None, "页面里没有这个对象"
+    info = actions(decl)[o["id"]]
+    if not info["can"]:
+        return None, info["why"] or "现在不能触发"
+    chosen = {}
+    if has_block(decl, "form") and isinstance(params, dict) and params:
+        form = {f["name"]: f for f in info["form"]}
+        unknown = sorted(str(k) for k in params if k not in form)
+        if unknown:
+            return None, "这些参数不能在这里改：" + "、".join(unknown)[:120]
+        for name, value in params.items():
+            f = form[name]
+            if value == f["default"]:
+                continue
+            why = runner.param_problem({"type": f["type"], "choices": f["choices"]}, value) if f["defined"] else \
+                ("" if isinstance(value, (bool, int, float)) or (isinstance(value, str) and len(value) <= runner.PARAM_TEXT_MAX)
+                 else f"要填是否、数字或文字，最多 {runner.PARAM_TEXT_MAX} 个字")
+            if why:
+                return None, f"参数「{name}」{why}"
+            chosen[name] = value
+    arch, executor = _source(decl)
+    op = find_op(o["project"], arch, executor)
+    rec = runner.create(o["project"], [(op, {op["params"][0]["name"]: info["job"]})], f"页面「{decl['title']}」：{o['name']}",
+                        step_with={executor: {"params": chosen}} if chosen else None, src="button")
+    return runner.view(rec), ""
+
+
+def register_object(pid, object_id, kind=""):
+    """使用者在页面上把一个对象登记进它所属项目的档案。规则和对话里的「登记到档案」一样：叫法用任务的名字，
+    已经有同样的叫法或同样的地址就不登记；性质不填就是最严的一档。返回 (成不成, 原因)。"""
+    decl = get(pid)
+    if not decl:
+        return False, "没有这个页面"
+    o = next((x for x in decl["objects"] if x["id"] == object_id), None)
+    if not o:
+        return False, "页面里没有这个对象"
+    arch, _ = _source(decl)
+    if not arch.get("key"):
+        return False, "这种来源的对象不能登记到档案"
+    project = o.get("project") or ""
+    if not project:
+        return False, "留在全局的对象不能登记，先改所属项目"
+    if kind and kind not in (arch.get("kinds") or ()):
+        return False, "性质只能是：" + "、".join(arch.get("kinds") or ())
+    current = conf.get(arch["key"], project=project) or {}
+    if o["name"] in current:
+        return False, f"档案里已经有叫「{o['name']}」的一项，没有登记"
+    same = next((n for n, j in current.items() if isinstance(j, dict) and str(j.get("url") or "").rstrip("/") == o["url"].rstrip("/")), None)
+    if same:
+        return False, f"这个任务已经登记过，叫法是「{same}」"
+    merged = dict(current)
+    merged[o["name"]] = arch["entry"](o, kind)
+    ok, msg = conf.put("project", arch["key"], merged, project, by="button")
+    return ok, "已登记" if ok else msg
+
+
 # ---------- 接口 ----------
 
 def _off():
@@ -384,4 +578,40 @@ def api_delete(query, body):
     if not enabled():
         return _off()
     ok, msg = delete(str(body.get("id") or ""))
+    return 200, {"ok": ok, "enabled": True, "msg": msg}
+
+
+@extend.route("GET", "/api/x/pages/actions")
+def api_actions(query, body):
+    if not enabled():
+        return _off()
+    decl = get(str(query.get("id") or ""))
+    if not decl:
+        return _no()
+    allowed = has_block(decl, "actions")
+    return 200, {"ok": True, "enabled": True, "command": command.enabled(), "allowed": allowed, "form": has_block(decl, "form"),
+                 "kinds": JOB_KIND_NAMES, "objects": actions(decl) if allowed else {}}
+
+
+@extend.route("POST", "/api/x/pages/allow")
+def api_allow(query, body):
+    if not enabled():
+        return _off()
+    decl, msg = set_actions(str(body.get("id") or ""), bool(body.get("on")))
+    return 200, (_page(decl) if decl else {"ok": False, "enabled": True, "msg": msg})
+
+
+@extend.route("POST", "/api/x/pages/run")
+def api_run(query, body):
+    if not enabled():
+        return _off()
+    run, msg = start_run(str(body.get("id") or ""), str(body.get("object") or ""), body.get("params"))
+    return 200, {"ok": bool(run), "enabled": True, "msg": msg, "run": run}
+
+
+@extend.route("POST", "/api/x/pages/register")
+def api_register(query, body):
+    if not enabled():
+        return _off()
+    ok, msg = register_object(str(body.get("id") or ""), str(body.get("object") or ""), str(body.get("kind") or ""))
     return 200, {"ok": ok, "enabled": True, "msg": msg}

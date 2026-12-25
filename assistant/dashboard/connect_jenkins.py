@@ -227,7 +227,10 @@ def actions():
 
 def _entry(obj, kind):
     """把一个扫到的任务变成档案里构建任务表的一项。性质没给就不写：没写的按发布类对待，每次都要确认。"""
-    entry = {"url": obj["url"], "params": {p["name"]: p["default"] for p in obj.get("params") or []}}
+    params = obj.get("params") or []
+    entry = {"url": obj["url"], "params": {p["name"]: p["default"] for p in params}}
+    if params:                           # 参数的类型和可选项一并存下：页面上的表单按它给控件，运行器按它检查值
+        entry["param_defs"] = {p["name"]: {"type": p["type"], "choices": [str(c) for c in p.get("choices") or []]} for p in params}
     if kind in JOB_KINDS:
         entry["kind"] = kind
     return entry

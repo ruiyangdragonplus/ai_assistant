@@ -285,3 +285,32 @@ class TestJiraKeyCheck(DataDirCase):
         with self.answer(404):
             self.assertEqual(archive.jira_key_problem("DEMO"), "")
         self.assertEqual(self.calls, [])
+
+
+class TestJobParamDefs(DataDirCase):
+    """构建任务表里可选的参数定义：类型和可选项。没有它的老登记照旧合规。"""
+
+    def put(self, entry):
+        return conf.put("project", "jenkins.jobs", {"合成任务": dict({"url": "https://ci.example.test/job/a"}, **entry)}, project="DemoProj")
+
+    def test_old_entries_without_definitions_still_pass(self):
+        self.assertEqual(self.put({"kind": "daily", "params": {"BRANCH": "main", "CLEAN": False}}), (True, "已保存"))
+        self.assertEqual(self.put({}), (True, "已保存"))
+
+    def test_good_definitions(self):
+        ok, msg = self.put({"params": {"BRANCH": "main", "CLEAN": False, "ENV": "dev", "FILE": ""},
+                            "param_defs": {"BRANCH": {"type": "text"}, "CLEAN": {"type": "bool", "choices": []},
+                                           "ENV": {"type": "choice", "choices": ["dev", "prod"]}, "FILE": {"type": "other"}}})
+        self.assertTrue(ok, msg)
+        self.assertEqual(conf.get("jenkins.jobs", project="DemoProj")["合成任务"]["param_defs"]["ENV"]["choices"], ["dev", "prod"])
+
+    def test_bad_definitions_are_refused(self):
+        base = {"BRANCH": "main"}
+        for defs, word in (("不是表", "键值表"), ({"BRANCH": "text"}, "类型"), ({"BRANCH": {"type": "number"}}, "类型"),
+                           ({"BRANCH": {"type": "choice", "choices": "dev"}}, "可选项"),
+                           ({"BRANCH": {"type": "choice", "choices": [1, 2]}}, "可选项"),
+                           ({"BRANCH": {"type": "choice", "choices": ["x"] * 51}}, "可选项"),
+                           ({"OTHER": {"type": "text"}}, "默认参数里没有")):
+            ok, msg = self.put({"params": base, "param_defs": defs})
+            self.assertFalse(ok, defs)
+            self.assertIn(word, msg)

@@ -1,9 +1,12 @@
-/* 生成的页面：对话里扫描以后保留下来的页面，每个在左侧是一个标签。这一版只能看。
+/* 生成的页面：对话里扫描以后保留下来的页面，每个在左侧是一个标签。默认只能看；
+ * 打开「允许触发」以后，登记过的任务旁边有触发按钮。
  *
- * 只用页面自己的接口（/api/x/pages/…）。页面上画什么由后台存的声明决定：块的种类、列的种类是固定的几种，
+ * 触发不直接调来源：点按钮只是让后台用一个标准操作建一条运行记录，停在预览；确认、执行、重做、终止
+ * 都走指令已有的接口（/api/x/command/…），卡片也用指令页的那一种画法。没有一个按钮是点了就直接触发的。
+ *
+ * 只用页面自己的接口（/api/x/pages/…）和上面说的指令接口。页面上画什么由后台存的声明决定：块的种类、列的种类是固定的几种，
  * 这里只认这几种，别的不画。对象的状态每次打开页面时取一次，后台不轮询。
  * 所有文字进 textContent。链接只经 CSMX.extlink 建：地址必须在后台给出的来源地址之下，否则只显示文字。
- * 这里的按钮只改页面自己（所属项目、隐藏、删除）和重新去读来源，没有任何会触发构建的东西。
  */
 (function () {
   "use strict";
@@ -14,6 +17,8 @@
 
   var STATE = { success: "成功", failure: "失败", unstable: "不稳定", aborted: "已中止", running: "进行中", never: "还没有构建过" };
   var COLS = { name: "名字", state: "状态", when: "时间", link: "链接", path: "位置" };
+  var RUN_POLL_MS = 3000;
+  var RUN_OVER = { done: 1, cancelled: 1 };
   var known = {};          // 页面编号 -> 已经登记了视图
   var P = {};              // 页面编号 -> 这个页面现在的数据和界面
 
@@ -49,8 +54,94 @@
       if (!r || !r.ok) { S.err = (r && r.msg) || "页面读不到"; S.decl = null; return draw(id); }
       take(S, r);
       draw(id);
+      fetchActs(id);
       return fetchState(id, false);
     });
+  }
+
+  // ---------- 触发：能不能、表单、运行 ----------
+  function fetchActs(id) {
+    var S = P[id];
+    return X.api("/api/x/pages/actions?id=" + encodeURIComponent(id)).then(function (r) {
+      if (!r || !r.ok) return;
+      S.acts = r;
+      S.runs = S.runs || {};
+      S.forms = S.forms || {};
+      Object.keys(r.objects || {}).forEach(function (oid) {       // 打开页面时还没结束的运行：直接显示出来
+        var run = r.objects[oid].run;
+        if (run && !S.runs[oid]) S.runs[oid] = run;
+      });
+      softDraw(id);
+      pollRuns(id);
+    });
+  }
+
+  // 正在表单里打字的时候不重画（会丢掉焦点），等下一次
+  function softDraw(id) {
+    var S = P[id];
+    var a = document.activeElement;
+    if (S && S.root && a && S.root.contains(a) && (a.tagName === "INPUT" || a.tagName === "TEXTAREA")) { S.stale = true; return; }
+    draw(id);
+  }
+
+  function allow(id, on) {
+    var S = P[id];
+    post("allow", { id: id, on: on }).then(function (r) {
+      if (!r || !r.ok) { X.toast((r && r.msg) || "没有成功", "err"); return; }
+      take(S, r);
+      fetchActs(id);
+    });
+  }
+
+  function register(id, o, kind) {
+    post("register", { id: id, object: o.id, kind: kind || "" }).then(function (r) {
+      X.toast((r && r.msg) || (r && r.ok ? "已登记" : "没有登记上"), r && r.ok ? "" : "err");
+      fetchActs(id);
+    });
+  }
+
+  function startRun(id, o, params) {
+    var S = P[id];
+    post("run", { id: id, object: o.id, params: params || null }).then(function (r) {
+      if (!r || !r.ok || !r.run) { X.toast((r && r.msg) || "没有开始", "err"); return fetchActs(id); }
+      S.runs[o.id] = r.run;
+      delete S.forms[o.id];
+      draw(id);
+      fetchActs(id);            // 这个对象现在有一次没结束的运行：按钮要收起来
+    });
+  }
+
+  function actRun(id, oid, action) {
+    var S = P[id];
+    var run = S.runs[oid];
+    if (!run) return;
+    X.api("/api/x/command/" + action, { id: run.id }).then(function (r) {
+      if (r && r.run) S.runs[oid] = r.run;
+      if (!r || !r.ok) X.toast((r && r.msg) || "没有成功", "err");
+      draw(id);
+      pollRuns(id);
+    });
+  }
+
+  function pollRuns(id) {
+    var S = P[id];
+    if (!S) return;
+    clearTimeout(S.runTimer);
+    var live = Object.keys(S.runs || {}).filter(function (oid) { return X.command && X.command.live && X.command.live[S.runs[oid].status]; });
+    if (!live.length || !S.root || !S.root.isConnected) return;
+    S.runTimer = setTimeout(function () {
+      Promise.all(live.map(function (oid) {
+        return X.api("/api/x/command/run?id=" + encodeURIComponent(S.runs[oid].id)).then(function (r) {
+          if (!r || !r.ok || !r.run || !S.runs[oid]) return false;
+          S.runs[oid] = r.run;
+          return !!RUN_OVER[r.run.status];
+        });
+      })).then(function (over) {
+        softDraw(id);
+        if (over.some(function (x) { return x; })) { fetchState(id, true); fetchActs(id); }   // 有一次跑完了：看看最新的构建结果
+        else pollRuns(id);
+      });
+    }, RUN_POLL_MS);
   }
 
   function take(S, r) {
@@ -82,6 +173,7 @@
       take(S, r);
       if (okMsg) X.toast(okMsg);
       draw(id);
+      fetchActs(id);
     });
   }
 
@@ -94,6 +186,7 @@
       if (!r || !r.ok) { S.note = "没有扫成：" + ((r && r.msg) || "原因不明"); return draw(id); }
       take(S, r);
       S.note = "重新扫描：" + (r.msg || "做完了");
+      fetchActs(id);
       fetchState(id, true);
     });
   }
@@ -147,6 +240,13 @@
     if (d.chat && X.chat && typeof X.chat.open === "function") {
       kids.push(btn("继续修改", function () { X.show("chat"); X.chat.open(d.chat); }, "btn sm ghost"));
     }
+    if (S.acts) {
+      var on = !!S.acts.allowed;
+      var sw = btn("允许触发：" + (on ? "开" : "关"), function () { allow(id, !on); }, on ? "btn sm" : "btn sm ghost");
+      sw.title = S.acts.command ? "开着时，登记过的任务旁边有触发按钮。点了先出预览，确认以后才执行" : "指令没有开启，页面上不能触发";
+      if (!S.acts.command && !on) sw.disabled = true;
+      kids.push(sw);
+    }
     kids.push(btn("提意见", function () { S.fb = !S.fb; draw(id); }, "btn sm ghost"));
     kids.push(del);
     return el("div", { cls: "x-pg-head" }, kids);
@@ -182,7 +282,7 @@
     if (col === "name") {
       return el("span", { cls: "x-pg-name" }, [o.name, o["new"] ? el("span", { cls: "x-pg-tag", text: "新" }) : null]);
     }
-    if (col === "state") return el("span", { cls: st.cls, text: st.text });
+    if (col === "state") return el("span", { cls: st.cls, text: st.text, title: st.text });
     if (col === "when") return el("span", { cls: "x-pg-dim", text: st.when || "" });
     if (col === "path") return el("span", { cls: "x-pg-dim", text: o.path || "顶层" });
     if (col === "link") {
@@ -193,6 +293,71 @@
     return null;
   }
 
+  // 这一行能做什么：触发、登记，或者写明为什么不能
+  function actCell(id, S, o) {
+    var info = ((S.acts || {}).objects || {})[o.id];
+    if (!info) return el("div", { cls: "x-pg-c x-pg-c-act" });
+    var kids = [];
+    if (info.can) {
+      var go = el("button", { cls: "btn sm", type: "button", text: "触发" + (info.confirm ? " ⚠" : ""), onclick: function () {
+        if (info.form && info.form.length) { S.forms[o.id] = S.forms[o.id] ? null : { values: {} }; draw(id); }
+        else startRun(id, o, null);
+      } });
+      go.title = "档案里的叫法：" + info.job + "（" + info.kind + "）。" + (info.confirm ? "发布、提审类的构建每次都要确认。" : "") + "点了先出预览";
+      kids.push(go);
+    } else if (info.register) {
+      var kind = el("select", { cls: "select x-pg-kind", title: "这个任务的性质。不填的按发布类对待，每次触发都要确认" },
+        [el("option", { value: "", text: "性质不填" })].concat(Object.keys(S.acts.kinds || {}).map(function (k) {
+          return el("option", { value: k, text: S.acts.kinds[k] });
+        })));
+      kids.push(kind);
+      kids.push(el("button", { cls: "btn sm ghost", type: "button", text: "登记", title: "登记到「" + (o.project || "") + "」的档案，登记以后才能触发",
+        onclick: function () { register(id, o, kind.value); } }));
+    } else if (!S.runs[o.id]) {
+      kids.push(el("span", { cls: "x-pg-dim x-pg-why", title: info.why, text: info.why }));
+    }
+    return el("div", { cls: "x-pg-c x-pg-c-act" }, kids);
+  }
+
+  // 触发前选参数的表单。初值是档案里的默认值；只把改过的交上去
+  function formPanel(id, S, o) {
+    var info = S.acts.objects[o.id];
+    var st = S.forms[o.id];
+    var rows = info.form.map(function (f) {
+      var has = Object.prototype.hasOwnProperty.call(st.values, f.name);
+      var cur = has ? st.values[f.name] : f["default"];
+      var ctl;
+      if (f.type === "bool") {
+        ctl = el("input", { type: "checkbox" });
+        ctl.checked = cur === true;
+        ctl.addEventListener("change", function () { st.values[f.name] = ctl.checked; });
+      } else if (f.type === "choice") {
+        ctl = el("select", { cls: "select x-pg-fctl" }, f.choices.map(function (c) { return el("option", { value: c, text: c }); }));
+        ctl.value = String(cur);
+        ctl.addEventListener("change", function () { st.values[f.name] = ctl.value; });
+      } else {
+        ctl = el("input", { cls: "input x-pg-fctl", type: "text", maxlength: "500", spellcheck: "false" });
+        ctl.value = cur === null || cur === undefined ? "" : String(cur);
+        ctl.addEventListener("input", function () { st.values[f.name] = ctl.value; });
+      }
+      return el("label", { cls: "x-pg-frow" }, [el("span", { cls: "x-pg-flbl", text: f.name }), ctl]);
+    });
+    return el("div", { cls: "x-pg-panel" }, [el("div", { cls: "x-pg-dim", text: "触发「" + info.job + "」前可以改参数。没改的用档案里的默认值" })]
+      .concat(rows).concat([el("div", { cls: "x-pg-row" }, [
+        el("button", { cls: "btn sm", type: "button", text: "看预览", onclick: function () { startRun(id, o, st.values); } }),
+        el("button", { cls: "btn sm ghost", type: "button", text: "取消", onclick: function () { delete S.forms[o.id]; draw(id); } })
+      ])]));
+  }
+
+  function runPanel(id, S, o) {
+    var run = S.runs[o.id];
+    var kids = [X.command.card(run, function (a) { actRun(id, o.id, a); })];
+    if (RUN_OVER[run.status]) {
+      kids.push(el("button", { cls: "x-link", type: "button", text: "收起", onclick: function () { delete S.runs[o.id]; draw(id); fetchActs(id); } }));
+    }
+    return el("div", { cls: "x-pg-panel" }, kids);
+  }
+
   function drawRow(id, S, o, cols) {
     var sel = el("select", { cls: "select x-pg-proj", title: "这个对象属于哪个项目", onchange: function () { change(id, { object: o.id, project: sel.value }); } },
       [el("option", { value: "", text: "全局" })].concat((S.projects || []).map(function (p) { return el("option", { value: p, text: p }); })));
@@ -200,25 +365,32 @@
     var tail = [sel];
     if (o.gone) tail.push(el("button", { cls: "x-link", type: "button", text: "删掉", onclick: function () { change(id, { object: o.id, remove: true }, "已从页面里删掉"); } }));
     else tail.push(el("button", { cls: "x-link", type: "button", text: "隐藏", onclick: function () { change(id, { object: o.id, hidden: true }); } }));
-    return el("div", { cls: "x-pg-line" + (o.gone ? " x-pg-gone" : "") }, cols.map(function (c) {
+    var allowed = !!(S.acts && S.acts.allowed);
+    var line = el("div", { cls: "x-pg-line" + (o.gone ? " x-pg-gone" : "") }, cols.map(function (c) {
       return el("div", { cls: "x-pg-c x-pg-c-" + c }, [cell(S, o, c)]);
-    }).concat([el("div", { cls: "x-pg-c x-pg-c-tail" }, tail)]));
+    }).concat(allowed ? [actCell(id, S, o)] : []).concat([el("div", { cls: "x-pg-c x-pg-c-tail" }, tail)]));
+    var out = [line];
+    if (allowed && S.forms && S.forms[o.id] && S.acts.objects[o.id] && S.acts.objects[o.id].can) out.push(formPanel(id, S, o));
+    if (S.runs && S.runs[o.id] && X.command && typeof X.command.card === "function") out.push(runPanel(id, S, o));
+    return out;
   }
 
   function drawObjects(id, S, block) {
     var cols = (block.columns || []).filter(function (c) { return COLS[c]; });
     var objs = visible(S);
+    var allowed = !!(S.acts && S.acts.allowed);
     var out = [el("div", { cls: "x-pg-line x-pg-th" }, cols.map(function (c) { return el("div", { cls: "x-pg-c x-pg-c-" + c, text: COLS[c] }); })
+      .concat(allowed ? [el("div", { cls: "x-pg-c x-pg-c-act", text: "触发" })] : [])
       .concat([el("div", { cls: "x-pg-c x-pg-c-tail", text: "所属项目" })]))];
     if (!objs.length) out.push(el("div", { cls: "x-pg-dim x-pg-empty", text: "这里没有对象。" + (X.project && X.project() ? "顶栏选了项目，只显示这个项目的。" : "") }));
     if (block.group_by === "none") {
-      objs.forEach(function (o) { out.push(drawRow(id, S, o, cols)); });
+      objs.forEach(function (o) { drawRow(id, S, o, cols).forEach(function (n) { out.push(n); }); });
     } else {
       var groups = {};
       objs.forEach(function (o) { (groups[o.project || ""] = groups[o.project || ""] || []).push(o); });
       Object.keys(groups).sort(function (a, b) { return a === "" ? 1 : b === "" ? -1 : a < b ? -1 : 1; }).forEach(function (g) {     // 全局排最后
         out.push(el("div", { cls: "x-pg-group", text: (g || "全局") + "　" + groups[g].length + " 个" }));
-        groups[g].forEach(function (o) { out.push(drawRow(id, S, o, cols)); });
+        groups[g].forEach(function (o) { drawRow(id, S, o, cols).forEach(function (n) { out.push(n); }); });
       });
     }
     return el("div", { cls: "x-pg-table" }, out);
@@ -239,7 +411,11 @@
     S.root.textContent = "";
     if (!S.decl) { S.root.appendChild(el("div", { cls: "x-pg-dim", text: S.err || "正在读取…" })); return; }
     S.proj = typeof X.project === "function" ? X.project() : "";
+    S.stale = false;
     S.root.appendChild(drawHead(id, S));
+    if (S.acts && S.acts.allowed && !S.acts.command) {
+      S.root.appendChild(el("div", { cls: "x-pg-warn", text: "指令没有开启，页面上不能触发。到档案页打开「指令」以后才有触发按钮。" }));
+    }
     if (S.fb) S.root.appendChild(drawFeedback(id, S));
     if (S.note) S.root.appendChild(el("div", { cls: "x-pg-dim", text: S.note }));
     if (S.stateNote) S.root.appendChild(el("div", { cls: "x-pg-warn", text: S.stateNote }));
@@ -267,7 +443,7 @@
     }
     // 面板每次刷新数据都会走到这里。状态不跟着面板轮询：只有顶栏换了项目才重画
     var top = typeof X.project === "function" ? X.project() : "";
-    if (S.decl && top !== S.proj) draw(id);
+    if (S.decl && (top !== S.proj || S.stale)) softDraw(id);
   }
 
   X.pages = { reload: reload };

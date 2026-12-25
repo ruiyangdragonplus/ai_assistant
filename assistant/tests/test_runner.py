@@ -465,3 +465,73 @@ class TestCommand(Base):
 if __name__ == "__main__":
     import unittest
     unittest.main()
+
+
+class TestStepWithAndSource(Base):
+    """建记录时给某种步骤附带参数（页面的表单用）、指明来源；触发构建的执行器检查参数的值。"""
+
+    def setUp(self):
+        super().setUp()
+        jobs = conf.get("jenkins.jobs", project=P)
+        jobs["带定义的"] = {"url": URL + "typed", "kind": "daily", "params": {"BRANCH": "main", "CLEAN": False, "ENV": "dev", "FILE": ""},
+                         "param_defs": {"BRANCH": {"type": "text"}, "CLEAN": {"type": "bool"},
+                                        "ENV": {"type": "choice", "choices": ["dev", "prod"]}, "FILE": {"type": "other"}}}
+        conf.put("project", "jenkins.jobs", jobs, project=P)
+
+    def go(self, job, params, src="text"):
+        rec = runner.create(P, [(self.put(decl()), {"job": job})], "合成的一句话", step_with={"jenkins_build": {"params": params}}, src=src)
+        self.assertEqual((rec["status"], self.f.calls), ("preview", []))          # 建记录不执行
+        rec, _ = runner.confirm(rec["id"], self.f.deps())
+        return rec
+
+    def sent(self):
+        call = next(c for c in self.f.calls if c[0] == "jenkins_build")
+        return call[1], json.loads(call[2])
+
+    def test_extra_params_reach_the_trigger(self):
+        rec = self.go("日常包", {"BRANCH": "feature/x"})
+        self.assertEqual(rec["status"], "done")
+        self.assertEqual(self.sent(), (URL + "daily", {"BRANCH": "feature/x", "CLEAN": False}))
+
+    def test_braces_in_values_are_data_not_placeholders(self):
+        self.go("日常包", {"BRANCH": "{job}-{nope}"})
+        self.assertEqual(self.sent()[1]["BRANCH"], "{job}-{nope}")
+
+    def test_only_the_named_executor_gets_them(self):
+        rec = runner.create(P, [(self.put(decl()), {"job": "日常包"})], "", step_with={"jenkins_build": {"params": {"BRANCH": "x"}}})
+        self.assertEqual([("params" in s["with"]) for s in runner.get(rec["id"])["steps"]], [True, False])
+        plain = runner.create(P, [(self.put(decl()), {"job": "日常包"})], "")
+        self.assertFalse(any("params" in s["with"] for s in plain["steps"]))
+
+    def test_unregistered_param_name_is_still_refused(self):
+        rec = self.go("日常包", {"SECRET": "x"})
+        self.assertEqual((rec["status"], self.f.calls), ("failed", []))
+        self.assertIn("没有登记", rec["steps"][0]["msg"])
+
+    def test_values_are_checked_against_definitions(self):
+        good = ({"BRANCH": "feature/x"}, {"CLEAN": True}, {"ENV": "prod"}, {})
+        bad = (({"BRANCH": 5}, "文字"), ({"BRANCH": "长" * 501}, "文字"), ({"CLEAN": "true"}, "是或否"), ({"ENV": "staging"}, "只能是"),
+               ({"FILE": "x"}, "不能"))
+        for params in good:
+            del self.f.calls[:]
+            self.assertEqual(self.go("带定义的", params)["status"], "done", params)
+            self.assertEqual(self.sent()[1], dict({"BRANCH": "main", "CLEAN": False, "ENV": "dev", "FILE": ""}, **params))
+        for params, word in bad:
+            del self.f.calls[:]
+            rec = self.go("带定义的", params)
+            self.assertEqual((rec["status"], self.f.calls), ("failed", []), params)
+            self.assertIn(word, rec["steps"][0]["msg"])
+
+    def test_old_entries_without_definitions_are_not_checked(self):
+        self.assertEqual(self.go("日常包", {"BRANCH": 5, "CLEAN": "随便"})["status"], "done")
+
+    def test_release_kind_still_waits_for_a_second_confirm(self):
+        rec = self.go("发布包", {})
+        self.assertEqual((rec["status"], self.f.calls), ("waiting_confirm", []))
+
+    def test_source_is_recorded(self):
+        for src, want in (("button", "button"), ("text", "text"), ("nonsense", "text")):
+            del self.f.calls[:]
+            rec = self.go("日常包", {}, src=src)
+            ev = [e for e in oplog.load() if e["ev"] == "open" and e["item"].endswith(rec["id"])][0]
+            self.assertEqual((rec["src"], ev["src"]), (want, want))
