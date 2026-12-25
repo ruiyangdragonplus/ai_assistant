@@ -18,6 +18,7 @@ import time
 
 import chattools
 import chatwrite      # noqa: F401  import 时登记会改东西的工具
+import chatscan       # noqa: F401  import 时登记和扫描有关的工具
 import conf
 import extend
 import material
@@ -177,7 +178,7 @@ def _items_brief(t, limit):
         for i in (c.get("items") or []) if c.get("ok") else []:
             ident = i.get("id") or i.get("key") or i.get("name")
             if ident:
-                more = [str(i.get(k)) for k in ("title", "label", "summary", "status", "what") if i.get(k)]
+                more = [str(i.get(k)) for k in ("title", "name", "label", "summary", "status", "what") if i.get(k)]
                 rows.append(f"{c.get('label') or c['tool']}｜编号 {ident}｜" + "｜".join(more[:3]))
     return rows[:limit]
 
@@ -341,8 +342,8 @@ def _quick_op(text, project):
     return decl if len(rest) <= conf.get("chat.quick_extra") else None
 
 
-def _run_calls(turn, calls, budget):
-    env = {"max_items": conf.get("chat.max_items")}
+def _run_calls(rec, turn, calls, budget):
+    env = _env(rec)
     for c in calls:
         done = len(turn["calls"])
         if done >= budget:
@@ -355,7 +356,7 @@ def _run_calls(turn, calls, budget):
 
 
 def _env(rec, card=None):
-    return {"project": rec.get("project") or "", "max_items": conf.get("chat.max_items"),
+    return {"project": rec.get("project") or "", "max_items": conf.get("chat.max_items"), "chat": rec.get("id") or "",
             "extra": dict((card or {}).get("extra") or {})}
 
 
@@ -442,7 +443,7 @@ def _answer(rec, turn, deps):
             tail = "".join(f"（{x}）" for x in tail if x)
             turn["say"] = (turn["say"] + "\n" if turn["say"] and tail else turn["say"]) + tail
             return
-        _run_calls(turn, reads, budget)
+        _run_calls(rec, turn, reads, budget)
         _save(rec)                       # 页面定时来取进展：查到哪一步了看得见
 
 

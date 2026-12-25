@@ -127,8 +127,8 @@ class TestRegistry(Base):
 
     def test_readonly_tools_and_writing_tools_are_kept_apart(self):
         readonly = {n for n, t in self._tools.items() if not t["writes"]}
-        self.assertEqual(readonly, {"todo_list", "task_list", "task_get", "build_list", "conf_list", "op_list",
-                                    "feedback_list", "note_feedback"})
+        own = {"todo_list", "task_list", "task_get", "build_list", "conf_list", "op_list", "feedback_list", "note_feedback"}
+        self.assertEqual(readonly - {"source_list", "scan", "page_list"}, own)     # 多出来的三个是扫描那一组的，别的测试文件引进来时才有
         for n, t in self._tools.items():
             if t["writes"]:
                 self.assertTrue(callable(t["preview"]), n)          # 会改东西的每个都有写卡片的函数

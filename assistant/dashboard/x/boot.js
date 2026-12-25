@@ -17,6 +17,9 @@
  *   CSMX.onData(fn)                           面板每次刷新数据后调用 fn(数据)。
  *   CSMX.data() / CSMX.badges() / CSMX.show(id)   取面板当前数据 / 重算角标 / 切到某个扩展视图。
  *   CSMX.project()                            顶栏现在选的项目；没选是空串。
+ *   CSMX.unview(id)                           去掉一个用 view 登记的视图；它正显示着就回到页面的第一个视图。
+ *   CSMX.extlink(text, url, origin)           建一个在新窗口打开的外部链接。url 必须在 origin 之下，否则只给一段文字。
+ *                                             origin 要用后台接口给的那个，不能用数据里带的。
  *
  * 不是面板页面（找不到导航或视图容器）时只提供 api、esc、el，别的什么都不做。
  */
@@ -33,6 +36,7 @@
     "command.js",
     "handback.js",
     "ladder.js",
+    "pages.js",
     "chat.js"
   ];
   var STYLE = "x.css";
@@ -415,6 +419,42 @@
     return v.handle;
   }
 
+  // 去掉一个登记过的视图（生成的页面被删掉时用）
+  function unview(id) {
+    var key = String(id === null || id === undefined ? "" : id).replace(/[^A-Za-z0-9_-]/g, "");
+    var vid = "x-" + key;
+    var v = views[vid];
+    if (!v) return false;
+    var wasActive = isActive(v);
+    try { if (v.nav.parentNode) v.nav.parentNode.removeChild(v.nav); } catch (e) { warn("导航项去不掉：" + key, e); }
+    try { if (v.el.parentNode) v.el.parentNode.removeChild(v.el); } catch (e2) { warn("视图去不掉：" + key, e2); }
+    delete views[vid];
+    order = order.filter(function (x) { return x !== vid; });
+    try { if (typeof VIEW_TITLES === "object" && VIEW_TITLES) delete VIEW_TITLES[vid]; } catch (e3) { /* 表取不到就算了 */ }
+    try { if (localStorage.getItem(VIEW_KEY) === vid) localStorage.removeItem(VIEW_KEY); } catch (e4) { /* 存不了不影响 */ }
+    if (wasActive) {
+      var first = NAV.querySelector(".nav-item[data-view]");
+      try { if (first) first.click(); } catch (e5) { warn("没能回到默认的视图", e5); }
+    }
+    return true;
+  }
+
+  // 外部链接：只有地址在 origin 之下、并且是 http / https 的才做成链接，别的只给文字。
+  // 这里不认数据里自称的来源：origin 由调用方从后台的接口拿。
+  function extlink(text, url, origin) {
+    var label = String(text === null || text === undefined ? "" : text);
+    var u = typeof url === "string" ? url : "";
+    var o = typeof origin === "string" ? origin.replace(/\/+$/, "") : "";
+    var ok = /^https?:\/\/[^\s]+$/.test(u) && /^https?:\/\/[^\s\/]+/.test(o) && (u === o || u.indexOf(o + "/") === 0);
+    if (!ok) return el("span", { text: label });
+    var a = doc.createElement("a");
+    a.href = u;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    a.textContent = label;
+    return a;
+  }
+
   // ---------- 接到页面上 ----------
   // 切视图：页面的 switchView 做完以后看一眼现在是谁
   switchWrapped = wrap("switchView", function () { afterSwitch(); });
@@ -432,6 +472,8 @@
   if (!dataWrapped) warn("没找到页面的刷新入口 renderAll，扩展视图不会跟着数据自动刷新");
 
   X.view = view;
+  X.unview = unview;
+  X.extlink = extlink;
   X.toast = toast;
   X.wrap = wrap;
   X.onData = onData;

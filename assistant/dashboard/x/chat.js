@@ -14,7 +14,7 @@
   var POLL_MS = 1500;
   var S = { root: null, top: null, log: null, foot: null, box: null, go: null, meter: null,
     enabled: null, projects: [], sel: null, chats: [], chat: null, limits: {}, modelReady: true, writing: false,
-    note: "", sig: "", seq: 0, timer: 0, opened: {}, edits: {} };
+    note: "", sig: "", seq: 0, timer: 0, opened: {}, edits: {}, paged: {} };
 
   var CARD_STATE = { running: "正在执行…", done: "✓ 已经执行", failed: "✗ 没有成功", declined: "没有做", stale: "没有执行，情况变了" };
 
@@ -237,6 +237,19 @@
     if (atEnd || busy()) S.log.scrollTop = S.log.scrollHeight;
   }
 
+  // 「保留页面」的卡片执行成功以后，让左侧的标签立刻出现
+  function syncPages() {
+    if (!S.chat || !X.pages || typeof X.pages.reload !== "function") return;
+    var fresh = false;
+    (S.chat.turns || []).forEach(function (t) {
+      (t.cards || []).forEach(function (c) {
+        var key = S.chat.id + "/" + c.id;
+        if (c.tool === "page_save" && c.state === "done" && !S.paged[key]) { S.paged[key] = 1; fresh = true; }
+      });
+    });
+    if (fresh) X.pages.reload();
+  }
+
   function drawFoot() {
     var c = S.chat;
     var lim = S.limits || {};
@@ -265,6 +278,7 @@
     drawTop();
     drawLog();
     drawFoot();
+    syncPages();
   }
 
   function render(box) {

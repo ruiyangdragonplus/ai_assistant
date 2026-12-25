@@ -20,7 +20,7 @@ import oplog
 PARAM_KINDS = ("text", "int", "choice", "project", "value")
 TEXT_MAX, TITLE_LEN, BRIEF_LEN = 200, 60, 200
 VALUE_MAX = 200               # value 类参数是文字时最多多少字
-CARD_TITLE, CARD_LINES, CARD_LINE_LEN, BUTTON_LEN = 120, 20, 2100, 12
+CARD_TITLE, CARD_LINES, CARD_LINE_LEN, BUTTON_LEN = 120, 40, 2100, 12
 CHANGED_MSG = "情况和出卡片的时候不一样了，没有执行。请重新说一遍"
 MAX_ITEMS_DEFAULT = 20
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,30}$")

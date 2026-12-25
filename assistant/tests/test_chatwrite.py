@@ -81,7 +81,8 @@ class TestAllWriteTools(Base):
     def test_every_write_tool_has_a_card_function_and_is_never_called_directly(self):
         names = {n for n, t in chattools.TOOLS.items() if t["writes"]}
         self.assertEqual(names, {"conf_set", "conf_reset", "todo_done", "promise_act", "task_act", "reopen_act",
-                                 "dispatch_req", "dispatch_jira", "dispatch_build", "dispatch_manual", "op_run", "reply_send"})
+                                 "dispatch_req", "dispatch_jira", "dispatch_build", "dispatch_manual", "op_run", "reply_send",
+                                 "page_save", "archive_add"})
         for n in names:
             self.assertFalse(chattools.call(n, {})["ok"], n)
         self.assertEqual(self.calls, [])
