@@ -75,7 +75,7 @@ def register(name, label, desc, params, fn, writes=False, preview=None, helper=N
         if p["name"] in seen:
             raise ValueError(f"{name} 的参数名重复：{p['name']}")
         seen.add(p["name"])
-    TOOLS[name] = {"name": name, "label": str(label or name), "desc": str(desc or ""), "writes": bool(writes), "fn": fn,
+    TOOLS[name] = {"name": name, "label": str(label or name), "desc": desc if callable(desc) else str(desc or ""), "writes": bool(writes), "fn": fn,
                    "preview": preview, "helper": helper, "helper_label": str(helper_label or "").strip()[:BUTTON_LEN],
                    "params": [{"name": p["name"], "kind": p["kind"], "label": str(p.get("label") or p["name"]),
                                "required": bool(p.get("required")), "choices": list(p.get("choices") or []),
@@ -88,7 +88,8 @@ def describe():
     out = []
     for name in sorted(TOOLS):
         t = TOOLS[name]
-        out.append({"name": name, "label": t["label"], "desc": t["desc"], "writes": t["writes"],
+        desc = str(t["desc"]() or "") if callable(t["desc"]) else t["desc"]     # 说明可以是函数：随开关变的那种
+        out.append({"name": name, "label": t["label"], "desc": desc, "writes": t["writes"],
                     "params": [{k: v for k, v in p.items() if v not in (None, [], "")} for p in t["params"]]})
     return out
 

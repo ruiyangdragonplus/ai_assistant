@@ -144,8 +144,22 @@ CUSTOM_HELP = ("内容只能是结构和样式：div、span、p、h1 到 h4、ul
                "数据用这几种写法取：{{title}} 页面标题；{{count}} 对象总数，{{count state=\"failure\"}} 某种状态的个数；"
                "{{#each objects}}…{{/each}} 对每个对象重复一遍，里面能用 {{name}} {{path}} {{project}} {{state}} {{state_code}} "
                "{{number}} {{when}}，可以加条件如 {{#each objects project=\"某项目\" state=\"failure\"}}；"
-               "循环里还能用 {{#if state=\"failure\"}}…{{/if}}。状态的代号有 success failure unstable aborted running never。")
+               "循环里还能用 {{#if state=\"failure\"}}…{{/if}}。状态的代号有 success failure unstable aborted running never。"
+               "属性里只能用不带条件的取值（如 class=\"row {{state_code}}\"）；不能写注释；文字里的尖括号写成 &lt;。")
+KIT_HELP = ("界面里还可以用面板提供的交互，在标签上写标记就行，你不能写脚本："
+            "循环里每个对象最外面的元素写 data-item（必须写在 {{#each objects}} 里面）；"
+            "一个空的容器写 data-filter=\"state\" 或 data-filter=\"project\"，那里会出现一排筛选的选项；"
+            "空容器写 data-search 会出现按名字找的输入框；空容器写 data-sort=\"name state when\"（可以只写其中几个）会出现排序的选项；"
+            "空元素写 data-count 会显示现在看得见的对象个数；"
+            "要几种视图切换：一个空容器写 data-views，每块内容写 data-view=\"名字\"，一次只显示一块；"
+            "对象里面放一个空元素写 data-run，这个对象能触发时那里会出现「触发」按钮（预览和确认在页面的清单里做）。"
+            "折叠展开用 details 和 summary 两个标签。")
 CUSTOM_HEAD = 300
+
+
+def _custom_desc():
+    return ("给一个已经保留的页面写一块自己排版的界面（看板、分栏、醒目的提示等）。page 用「看页面」结果里的编号。"
+            + CUSTOM_HELP + (KIT_HELP if pages.kit_enabled() else ""))
 
 
 def _custom_target(a, env):
@@ -156,7 +170,7 @@ def _custom_target(a, env):
     decl = pages.get(a["page"])
     if not decl:
         raise Refuse("没有这个页面。先用「看页面」看看有哪些")
-    why = pages.custom_problem(a["html"])
+    why = pages.custom_problem(a["html"], kit=pages.kit_enabled())
     if why:
         raise Refuse("这段界面不合规：" + why)
     return decl
@@ -179,10 +193,13 @@ def custom_preview(a, env, with_state=False):
 def _custom_card(a, env):
     decl = _custom_target(a, env)
     text = a["html"]
+    used = pages.custom_canon(text, kit=True)[2] if pages.kit_enabled() else []
+    how = (["用到的交互：" + "、".join(used),
+            "它放在隔离的框里，联不了网。里面的控件是面板提供的，助手写的内容里没有脚本；触发的预览和确认仍然在页面的清单里"]
+           if used else ["它放在隔离的框里：不带脚本，联不了网，里面没有能点的东西。页面原有的清单和按钮不受影响"])
     return {"title": "写界面：" + decl["title"], "button": "放进页面",
             "lines": ["给页面：" + decl["title"],
-                      f"这一块是助手写的界面，共 {len(text)} 个字（摘要 {hashlib.sha1(text.encode('utf-8')).hexdigest()[:8]}）",
-                      "它放在隔离的框里：不带脚本，联不了网，里面没有能点的东西。页面原有的清单和按钮不受影响",
+                      f"这一块是助手写的界面，共 {len(text)} 个字（摘要 {hashlib.sha1(text.encode('utf-8')).hexdigest()[:8]}）"] + how + [
                       ("开头：\n" if len(text) > CUSTOM_HEAD else "全文：\n") + text[:CUSTOM_HEAD],
                       "页面上原来有这样一块的话会被换掉"]}
 
@@ -266,8 +283,7 @@ register("page_save", "保留页面", "把一次扫描的结果保留成一个�
              {"name": "note", "kind": "text", "label": "说明", "max": pages.NOTE_MAX},
              {"name": "actions", "kind": "choice", "label": "要不要触发按钮", "choices": ["off", "on"]}],
          _page_save, writes=True, preview=_page_card)
-register("page_custom", "写界面", "给一个已经保留的页面写一块自己排版的界面（看板、分栏、醒目的提示等）。page 用「看页面」结果里的编号。"
-         + CUSTOM_HELP, [
+register("page_custom", "写界面", _custom_desc, [
              {"name": "page", "kind": "text", "label": "页面的编号", "required": True, "max": 40},
              {"name": "html", "kind": "text", "label": "界面的内容", "required": True, "max": pages.CUSTOM_MAX},
              {"name": "height", "kind": "int", "label": "高度", "min": pages.CUSTOM_HEIGHT[0], "max": pages.CUSTOM_HEIGHT[1]}],

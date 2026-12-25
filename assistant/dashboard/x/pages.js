@@ -90,7 +90,14 @@
       if (!r || !r.ok) { X.toast((r && r.msg) || "没有成功", "err"); return; }
       take(S, r);
       fetchActs(id);
+      refill(id);
     });
+  }
+
+  // 改了页面以后，后台给回来的「助手写的那一块」里没有状态。有这一块的话再取一次状态（有缓存，不会多问来源）
+  function refill(id) {
+    var S = P[id];
+    if (S && S.custom && S.custom.doc && S.connect) fetchState(id, false);
   }
 
   function register(id, o, kind) {
@@ -164,6 +171,66 @@
     });
   }
 
+  // ---------- 助手写的界面里的交互：框和面板之间说的话 ----------
+  // 框里跑的是面板自己的一段脚本，但这里仍然不信框说的任何话：每条消息都重新查。
+  // 沙箱框的来源地址是空的，所以认的是「消息是不是从这个页面现在的那个框来的」，不看来源地址。
+  var KIT_MARK = "csm-pagekit", KIT_TYPES = { ready: 1, height: 1, run: 1, ui: 1 };
+  var KIT_HEIGHT = [120, 900], KIT_UI_MAX = 2000, KIT_RUN_GAP_MS = 1000;
+  var kitFrames = [];                 // 现在页面上的交互框：{frame, id, S}
+  var kitListening = false;
+
+  function kitWatch(frame, id, S) {
+    kitFrames = kitFrames.filter(function (k) { return k.frame.isConnected; });
+    kitFrames.push({ frame: frame, id: id, S: S });
+    if (kitListening) return;
+    kitListening = true;
+    window.addEventListener("message", kitMessage);
+  }
+
+  function kitRunnable(S) {
+    if (S.readonly || !S.acts || !S.acts.allowed) return [];      // 预览里、没有允许触发的页面上，一个都不给
+    return visible(S).filter(function (o) { var info = (S.acts.objects || {})[o.id]; return !!(info && info.can); })
+      .map(function (o) { return o.id; });
+  }
+
+  function kitMessage(e) {
+    var d = e.data, k = null;
+    kitFrames.forEach(function (x) { if (x.frame.isConnected && x.frame.contentWindow === e.source) k = x; });
+    if (!k || !d || typeof d !== "object" || Array.isArray(d) || d.x !== KIT_MARK) return;
+    if (typeof d.type !== "string" || !Object.prototype.hasOwnProperty.call(KIT_TYPES, d.type)) return;
+    var S = k.S;
+    if (d.type === "ready") {
+      k.frame.contentWindow.postMessage({ x: KIT_MARK, type: "init", runnable: kitRunnable(S), ui: S.kitUi || null }, "*");
+    } else if (d.type === "height") {
+      if (typeof d.h === "number" && isFinite(d.h)) {
+        S.kitH = Math.max(KIT_HEIGHT[0], Math.min(KIT_HEIGHT[1], Math.round(d.h)));   // 记着，页面重画时框不会先缩回去
+        k.frame.style.height = S.kitH + "px";
+      }
+    } else if (d.type === "ui") {       // 选了哪个筛选之类：代存着，框重新加载以后递回去。只在这次打开页面期间有效
+      var text = "";
+      try { text = JSON.stringify(d.ui); } catch (err) { return; }
+      if (d.ui && typeof d.ui === "object" && text && text.length <= KIT_UI_MAX) S.kitUi = JSON.parse(text);
+    } else if (d.type === "run") {
+      kitRun(k.id, S, d.id);
+    }
+  }
+
+  // 框里点了「触发」：做的事和使用者点清单里那一行的「触发」完全一样，预览、表单、确认都在清单那边
+  function kitRun(id, S, oid) {
+    if (S.readonly || typeof oid !== "string" || !S.acts || !S.acts.allowed) return;
+    var now = Date.now();
+    if (S.kitRunAt && now - S.kitRunAt < KIT_RUN_GAP_MS) return;
+    var o = null;
+    (S.decl.objects || []).forEach(function (x) { if (x.id === oid && !x.hidden) o = x; });
+    var info = o && (S.acts.objects || {})[oid];
+    if (!info || !info.can) return;
+    S.kitRunAt = now;
+    if (visible(S).indexOf(o) < 0) { X.toast("这个对象现在不在上面的清单里（顶栏选了别的项目），切回来再触发", "err"); return; }
+    trigger(id, S, o, true);
+    var row = S.rows && S.rows[oid];
+    if (row && row.scrollIntoView) row.scrollIntoView({ block: "center" });
+  }
+
   function drawCustom(id, S) {
     var c = S.custom;
     if (!c) return null;
@@ -172,19 +239,29 @@
       return el("div", { cls: "x-pg-dim" }, [
         el("span", { text: "这里有一块助手写的界面，现在没有开启，所以不显示。到档案页打开「生成的页面：助手写的界面」就能看到。" }), drop]);
     }
+    if (c.bad) {
+      return el("div", { cls: "x-pg-dim" }, [
+        el("span", { text: "这里有一块助手写的界面不合规，没有显示。可以让助手重写，或者拿掉。" }), drop]);
+    }
     guardFrames();
+    var kit = c.mode === "kit";
     var ink = getComputedStyle(document.body).color || "";
     var doc = String(c.doc || "");
     if (c.mark && /^rgba?\([\d., ]+\)$/.test(ink)) doc = doc.replace(c.mark, "<style>body{color:" + ink + "}</style>");
     var frame = document.createElement("iframe");
     frame.className = "x-pg-frame";
-    frame.setAttribute("sandbox", "");
+    // 不用交互时框不给任何权限；用交互时只给「运行脚本」，脚本是面板自己的那一段，文档里的策略只认它
+    frame.setAttribute("sandbox", kit ? "allow-scripts" : "");
     frame.setAttribute("referrerpolicy", "no-referrer");
     frame.setAttribute("title", "助手写的界面");
-    frame.style.height = (c.height || 320) + "px";
+    frame.style.height = ((kit && S.kitH) || c.height || 320) + "px";
     frame.srcdoc = doc;
+    if (kit) kitWatch(frame, id, S);
+    var say = kit ? "以下是助手写的界面 · 里面的筛选和按钮是面板提供的"
+      : c.kit_off ? "以下是助手写的界面 · 里面的交互没有开启，现在只能看"
+        : "以下是助手写的界面 · 只能看，里面没有能点的东西";
     return el("div", { cls: "x-pg-custom" }, [
-      el("div", { cls: "x-pg-custom-tag" }, [el("span", { text: "以下是助手写的界面 · 只能看，里面没有能点的东西" }), drop]),
+      el("div", { cls: "x-pg-custom-tag" }, [el("span", { text: say }), drop]),
       frame,
       el("div", { cls: "x-pg-custom-tag", text: "以上是助手写的界面" })
     ]);
@@ -221,6 +298,7 @@
       if (okMsg) X.toast(okMsg);
       draw(id);
       fetchActs(id);
+      refill(id);
     });
   }
 
@@ -348,15 +426,26 @@
   }
 
   // 这一行能做什么：触发、登记，或者写明为什么不能
+  // 点「触发」：有参数表单的展开表单，没有的直接建一条停在预览的运行记录。
+  // keepOpen 是助手写的界面里的按钮用的：表单已经开着就留着，不来回开关
+  function trigger(id, S, o, keepOpen) {
+    var info = ((S.acts || {}).objects || {})[o.id];
+    if (!info || !info.can) return;
+    if (info.form && info.form.length) {
+      S.forms = S.forms || {};
+      if (S.forms[o.id] && !keepOpen) S.forms[o.id] = null;
+      else S.forms[o.id] = S.forms[o.id] || { values: {} };
+      draw(id);
+    } else startRun(id, o, null);
+  }
+
   function actCell(id, S, o) {
     var info = ((S.acts || {}).objects || {})[o.id];
     if (!info) return el("div", { cls: "x-pg-c x-pg-c-act" });
     var kids = [];
     if (info.can) {
-      var go = el("button", { cls: "btn sm", type: "button", text: "触发" + (info.confirm ? " ⚠" : ""), onclick: function () {
-        if (info.form && info.form.length) { S.forms[o.id] = S.forms[o.id] ? null : { values: {} }; draw(id); }
-        else startRun(id, o, null);
-      } });
+      var go = el("button", { cls: "btn sm", type: "button", text: "触发" + (info.confirm ? " ⚠" : ""),
+        onclick: function () { trigger(id, S, o, false); } });
       go.title = "档案里的叫法：" + info.job + "（" + info.kind + "）。" + (info.confirm ? "发布、提审类的构建每次都要确认。" : "") + "点了先出预览";
       kids.push(go);
     } else if (info.register) {
@@ -428,6 +517,7 @@
     var line = el("div", { cls: "x-pg-line" + (o.gone ? " x-pg-gone" : "") }, cols.map(function (c) {
       return el("div", { cls: "x-pg-c x-pg-c-" + c }, [cell(S, o, c)]);
     }).concat(allowed ? [actCell(id, S, o)] : []).concat([el("div", { cls: "x-pg-c x-pg-c-tail" }, tail)]));
+    if (S.rows) S.rows[o.id] = line;
     var out = [line];
     if (allowed && S.forms && S.forms[o.id] && S.acts.objects[o.id] && S.acts.objects[o.id].can) out.push(formPanel(id, S, o));
     if (S.runs && S.runs[o.id] && X.command && typeof X.command.card === "function") out.push(runPanel(id, S, o));
@@ -476,6 +566,7 @@
     if (!S.decl) { S.root.appendChild(el("div", { cls: "x-pg-dim", text: S.err || "正在读取…" })); return; }
     S.proj = typeof X.project === "function" ? X.project() : "";
     S.stale = false;
+    S.rows = {};
     S.root.appendChild(drawHead(id, S));
     if (S.acts && S.acts.allowed && !S.acts.command) {
       S.root.appendChild(el("div", { cls: "x-pg-warn", text: "指令没有开启，页面上不能触发。到档案页打开「指令」以后才有触发按钮。" }));

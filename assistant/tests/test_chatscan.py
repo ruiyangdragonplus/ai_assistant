@@ -371,3 +371,44 @@ class TestPageCustom(Base):
         r = extend.call("POST", "/api/x/chat/preview", {}, {"id": rec["id"], "card": card["id"]})[1]
         self.assertTrue(r["ok"], r)
         self.assertIn("<p>构建一览</p>", r["custom"]["doc"])
+
+
+KIT_HTML = ('<div data-filter="state"></div><div data-sort="name when"></div>'
+            '{{#each objects}}<p data-item>{{name}} <span data-run></span></p>{{/each}}')
+
+
+class TestPageCustomKit(Base):
+    def setUp(self):
+        super().setUp()
+        conf.put("personal", "pages.custom_enabled", True)
+        self.do("page_save", scan=self.scan_id(), title="构建一览")
+        self.pid = pages.list_all()[0]["id"]
+
+    def desc(self):
+        return next(t["desc"] for t in chattools.describe() if t["name"] == "page_custom")
+
+    def test_off_by_default(self):
+        self.no_card("page_custom", "交互没有开启", page=self.pid, html=KIT_HTML)
+        self.assertNotIn("data-filter", self.desc())                             # 没开的时候不告诉模型有这些写法
+
+    def test_on(self):
+        conf.put("personal", "pages.custom_kit_enabled", True)
+        for word in ("data-item", "data-filter", "data-search", "data-sort", "data-views", "data-view", "data-run", "data-count", "不能写脚本"):
+            self.assertIn(word, self.desc())
+        c = self.card("page_custom", page=self.pid, html=KIT_HTML)
+        text = "\n".join(c["lines"])
+        self.assertIn("用到的交互：筛选、排序、触发按钮", text)
+        self.assertIn("控件是面板提供的", text)
+        self.assertNotIn("没有能点的东西", text)
+        self.no_card("page_custom", "不能用", page=self.pid, html=KIT_HTML + "<script>x</script>")
+        self.no_card("page_custom", "不能用属性", page=self.pid, html='<p onclick="x()" data-item>a</p>')
+        self.assertTrue(self.do("page_custom", page=self.pid, html=KIT_HTML)["ok"])
+        got = extend.call("GET", "/api/x/pages/get", {"id": self.pid})[1]["custom"]
+        self.assertEqual((got["mode"], got["uses"]), ("kit", ["筛选", "排序", "触发按钮"]))
+
+    def test_card_without_markers_is_unchanged(self):
+        conf.put("personal", "pages.custom_kit_enabled", True)
+        c = self.card("page_custom", page=self.pid, html="<p>{{count}}</p>")
+        text = "\n".join(c["lines"])
+        self.assertIn("没有能点的东西", text)
+        self.assertNotIn("用到的交互", text)

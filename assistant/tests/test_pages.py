@@ -387,6 +387,22 @@ class TestCustomBlock(Base):
             why = pages.custom_problem(html)
             self.assertIn(word, why, html[:40])
 
+    def test_content_the_check_could_miss(self):
+        """检查看不到、浏览器却会当成标签的写法。每一种都实测过能让带策略的沙箱框连到外面。"""
+        hint = '<link rel="preconnect" href="http://outside.example.test">'
+        for html in (
+                "<p>a</p><!-->" + hint + "<p>b</p>-->",                           # 浏览器把 <!--> 当成空注释，后面是真标签
+                "<p>a</p><!-- x --!>" + hint + "-->",                            # 浏览器认 --!> 结束注释
+                "<p>a</p><!-- 普通的注释也不许 -->",
+                "<![CDATA[" + hint + "]]>", "<?x " + hint + "?>", "<!doctype html><p>a</p>",
+                '{{#each objects project="对不上的项目"}}' + hint + "{{/each}}",     # 条件对不上的循环：以前检查看不到里面
+                '{{#each objects}}{{#if state="failure"}}<script>x</script>{{/if}}{{/each}}',
+                '{{#each objects state="never"}}<p onclick="x()">a</p>{{/each}}',
+                '<p title="<b>x</b>">a</p>', "<p>1 < 2</p>", "<p>a</p><b", "<p>a\x00b</p>", "<p>a</p></link>"):
+            self.assertTrue(pages.custom_problem(html), html[:50])
+        self.assertEqual(pages.custom_problem("<p>1 &lt; 2，{{count}} 个</p>"), "")
+        self.assertEqual(pages.custom_problem('{{#each objects project="对不上的项目"}}<p>{{name}}</p>{{/each}}'), "")
+
     def test_only_one_and_validated_through_problem(self):
         a = self.page()
         self.assertEqual(pages.set_custom(a["id"], "<p>第一版</p>")[0], True)
@@ -421,3 +437,173 @@ class TestCustomBlock(Base):
         self.assertIsNone(r["custom"])
         self.assertFalse(pages.has_block(pages.get(a["id"]), "custom"))
         self.assertFalse(extend.call("POST", "/api/x/pages/custom_drop", {}, {"id": "p20260101-000000-abcd"})[1]["ok"])
+
+
+KIT = """<style>.g{display:flex}@media (min-width:1px){.c{padding:2px}}</style>
+<div data-filter="state"></div><div data-search></div><div data-sort="name state"></div><span data-count></span>
+<div data-views></div>
+<div data-view="看板" class="g">{{#each objects}}<div data-item class="c {{state_code}}"><b>{{name}}</b><span data-run></span></div>{{/each}}</div>
+<div data-view="清单"><details><summary>说明</summary>{{count}} 个</details></div>"""
+
+
+class TestCanon(Base):
+    """后台读懂助手写的内容以后自己重新写一遍，交给浏览器的只有重新写的这一份。"""
+
+    def setUp(self):
+        super().setUp()
+        conf.put("personal", "pages.custom_enabled", True)
+
+    def canon(self, text, **kw):
+        out, why, used = pages.custom_canon(text, **kw)
+        return out, why
+
+    def test_rewrites_and_is_stable(self):
+        out, why = self.canon('<DIV Class=a title=\'x"y\'>1 &lt; 2 &amp; 3<br/><p style="color:red">t</p></DIV>')
+        self.assertEqual(why, "")
+        self.assertEqual(out, '<div class="a" title="x&quot;y">1 &lt; 2 &amp; 3<br><p style="color:red">t</p></div>')
+        self.assertEqual(self.canon(out), (out, ""))                             # 再来一遍，结果不变
+        for text in (GOOD, KIT):
+            once, why = self.canon(text, kit=True)
+            self.assertEqual(why, "", text[:30])
+            self.assertEqual(self.canon(once, kit=True), (once, ""))
+
+    def test_markers_survive_and_fill_the_same(self):
+        out, why = self.canon(GOOD)
+        self.assertEqual(why, "")
+        for m in ('{{title}}', '{{count state="failure"}}', '{{#each objects project="DemoProj"}}', '{{#if state="failure"}}', "{{/each}}"):
+            self.assertIn(m, out)
+        a = self.page(title="合成页面")
+        pages.set_custom(a["id"], GOOD)
+        decl = pages.get(a["id"])
+        html = pages.render_custom(decl, connect.state("jenkins", decl["objects"])["states"])
+        self.assertIn("合成页面：共 4 个，失败 1 个", html)
+        self.assertIn('<div class="row success" title="apps"><b>demo-daily</b>', html)
+
+    def test_css_braces_do_not_look_like_markers(self):
+        out, why = self.canon("<style>@media (min-width:1px){.c{padding:2px}}</style><p>{{count}}</p>")
+        self.assertEqual(why, "")
+        self.assertEqual(pages.custom_problem("<style>@media (min-width:1px){.c{padding:2px}}</style><p>{{count}}</p>"), "")
+        self.assertNotIn("}}<", out.split("</style>")[0] + "<")
+
+    def test_what_canon_refuses(self):
+        for text in ("<p>a</p><!-- x -->", "<p>a</p><!-->" + "<link rel=preconnect href=//x.example.test>-->",
+                     '<p title="{{count state="failure"}}">a</p>',                # 属性里只许不带条件的取值
+                     "<p>{{count state=\"a&amp;b\"}}</p>",                       # 取值的写法里不许有 &
+                     "<style>p{color:red}</style><style><b></style>", "<p>a</p></br>", "<p>a</p><style>{{name}}</style>",
+                     '<div data-filter="state"></div>',                           # 没开交互时不认标记
+                     "<details ontoggle=\"x()\">a</details>", "<p>1 < 2</p>"):
+            self.assertTrue(self.canon(text)[1], text[:40])
+        self.assertEqual(self.canon("<details><summary>a</summary>b</details>")[1], "")
+
+    def test_kit_markers(self):
+        out, why, used = pages.custom_canon(KIT, kit=True)
+        self.assertEqual(why, "")
+        self.assertEqual(used, ["筛选", "搜索", "排序", "个数", "切换视图", "触发按钮"])
+        self.assertIn('<div data-item="" class="c {{state_code}}" data-id="{{id}}" data-state="{{state_code}}" data-project="{{project}}" '
+                      'data-name="{{name}}" data-when="{{when}}" data-number="{{number}}">', out)
+        self.assertIn('<div data-sort="name state">', out)
+        for bad in ('<div data-filter="path"></div>', '<div data-sort="name size"></div>', '<div data-sort=""></div>',
+                    '<div data-view="{{name}}">a</div>', '<div data-view="' + "长" * 21 + '">a</div>', '<div data-view="">a</div>',
+                    '<div data-anything="1">a</div>'):
+            self.assertTrue(pages.custom_canon(bad, kit=True)[1], bad)
+        self.assertIn("循环里", pages.custom_problem('<div data-item>在循环外面</div>'))
+        out, why, _ = pages.custom_canon('{{#each objects}}<div data-item data-id="假的" data-state="success">a</div>{{/each}}', kit=True)
+        self.assertEqual((why, out.count("data-id"), "假的" in out), ("", 1, False))      # 后台补的那几样，助手自己写的不认
+        # 开关关着时显示用的那种：标记不写出去，别的照旧
+        out, why, used = pages.custom_canon(KIT, kit=False, lenient=True)
+        self.assertEqual(why, "")
+        self.assertNotIn("data-", out)
+        self.assertEqual(used, ["筛选", "搜索", "排序", "个数", "切换视图", "触发按钮"])
+
+    def test_stored_text_is_rewritten_on_every_render_and_bad_text_is_not_shown(self):
+        conf.put("personal", "pages.custom_enabled", True)
+        a = self.page()
+        pages.set_custom(a["id"], "<P>{{count}}  个</P>")
+        decl = pages.get(a["id"])
+        self.assertEqual(next(b for b in decl["blocks"] if b["type"] == "custom")["html"], "<P>{{count}}  个</P>")   # 存的是原文
+        self.assertIn("<p>4  个</p>", pages.custom_document(decl, {}))
+        # 以前存下的、现在不合规的内容：接口不报错，这一块标成没有显示
+        bad = dict(decl, blocks=[b for b in decl["blocks"] if b["type"] != "custom"] + [{"type": "custom", "html": "<p>a</p><!--x-->", "height": 200}])
+        self.assertEqual(pages._custom_payload(bad, {}), {"bad": True})
+
+
+class TestKitDocument(Base):
+    """用了交互的界面：文档末尾多一段面板自己的脚本，策略里写明脚本只认它的内容摘要；框只给运行脚本的权限。"""
+
+    def setUp(self):
+        super().setUp()
+        conf.put("personal", "pages.custom_enabled", True)
+        conf.put("personal", "pages.custom_kit_enabled", True)
+        self.a = self.page()
+        self.assertEqual(pages.set_custom(self.a["id"], KIT), (True, ""))
+
+    def payload(self):
+        decl = pages.get(self.a["id"])
+        return decl, pages._custom_payload(decl, connect.state("jenkins", decl["objects"])["states"])
+
+    def test_kit_document(self):
+        import base64
+        import hashlib
+        decl, c = self.payload()
+        self.assertEqual((c["mode"], c["kit_off"], c["uses"]), ("kit", False, ["筛选", "搜索", "排序", "个数", "切换视图", "触发按钮"]))
+        doc = c["doc"]
+        self.assertEqual(doc.count("<script>"), 1)
+        js = doc.split("<script>")[1].split("</script>")[0]
+        digest = base64.b64encode(hashlib.sha256(js.encode("utf-8")).digest()).decode()
+        self.assertIn(f"script-src 'sha256-{digest}'", doc)                       # 策略里的摘要就是文档里这一段的摘要
+        self.assertNotIn("unsafe-inline'; script", doc)
+        self.assertNotIn("\r", js)
+        first = decl["objects"][0]
+        self.assertIn(f'data-id="{first["id"]}" data-state="success" data-project="DemoProj" data-name="demo-daily"', doc)
+        self.assertTrue(doc.rstrip().endswith("</script></body></html>"))
+
+    def test_switch_off_means_no_script_at_all(self):
+        conf.put("personal", "pages.custom_kit_enabled", False)
+        decl, c = self.payload()
+        self.assertEqual((c["mode"], c["kit_off"]), ("static", True))
+        for word in ("<script", "script-src", "data-", "kit-"):
+            self.assertNotIn(word, c["doc"])
+        self.assertIn("<b>demo-daily</b>", c["doc"])
+        self.assertTrue(pages.set_object(self.a["id"], decl["objects"][0]["id"], hidden=True)[0])   # 开关关了，页面照样能改能存
+        ok, msg = pages.set_custom(self.a["id"], KIT)                             # 但带标记的内容放不进去
+        self.assertFalse(ok)
+        self.assertIn("没有开启", msg)
+
+    def test_content_without_markers_stays_static(self):
+        pages.set_custom(self.a["id"], GOOD)
+        _, c = self.payload()
+        self.assertEqual((c["mode"], c["kit_off"], c["uses"]), ("static", False, []))
+        self.assertNotIn("<script", c["doc"])
+
+    def test_the_script_keeps_its_rules(self):
+        import io
+        text = io.open(pages.KIT_PATH, encoding="utf-8").read()
+        for word in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval", "Function(", "fetch", "XMLHttpRequest",
+                     "WebSocket", "RTCPeerConnection", "sendBeacon", "import(", "location", "window.open", "</script", "setAttribute", "href", "src"):
+            self.assertNotIn(word, text, word)
+        js, digest = pages.kit_script()
+        self.assertTrue(js and digest)
+
+    def test_without_the_script_file_everything_is_static(self):
+        keep, pages.KIT_PATH = pages.KIT_PATH, pages.KIT_PATH + ".missing"
+        try:
+            _, c = self.payload()
+            self.assertEqual((c["mode"], c["kit_off"]), ("static", True))
+            self.assertNotIn("<script", c["doc"])
+        finally:
+            pages.KIT_PATH = keep
+
+
+class TestAllowKeepsOtherBlocks(Base):
+    def test_turning_triggers_on_and_off_keeps_the_custom_block(self):
+        conf.put("personal", "pages.custom_enabled", True)
+        a = self.page()
+        self.assertEqual(pages.set_custom(a["id"], GOOD), (True, ""))
+        for on in (True, False, True):
+            decl, msg = pages.set_actions(a["id"], on)
+            self.assertEqual(msg, "")
+            types = [b["type"] for b in pages.get(a["id"])["blocks"]]
+            self.assertEqual(types.count("custom"), 1, types)
+            self.assertEqual("actions" in types, on)
+        types = [b["type"] for b in pages.get(a["id"])["blocks"]]
+        self.assertEqual((types.count("actions"), types.count("form")), (1, 1))

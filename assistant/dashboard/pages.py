@@ -12,6 +12,7 @@
   或别名，归那个项目；都对不上留在全局。不用模型。使用者改过的，以后重新扫描不覆盖。
 - 这里的接口都是使用者在自己的页面上直接点的，只改页面自己的声明，不改档案，不向来源发写请求。
 """
+import base64
 import copy
 import hashlib
 import html as _html
@@ -32,7 +33,8 @@ import store
 OFF_MSG = "页面没有开启"
 DIR_NAME = "pages"
 BLOCKS = ("summary", "objects", "links", "note", "actions", "form", "custom")
-ONCE = ("actions", "form", "custom")              # 这两种块各自最多一个。actions：登记过的对象旁边有触发按钮；form：触发前可以改参数
+ONCE = ("actions", "form", "custom")              # 这几种块各自最多一个。actions：登记过的对象旁边有触发按钮；form：触发前可以改参数
+ACTION_BLOCKS = ("actions", "form")               # 「允许触发」这个开关管的两块
 JOB_KIND_NAMES = {"daily": "日常", "release": "发布", "submit": "提审"}
 COLUMNS = ("name", "state", "when", "link", "path")
 DEFAULT_COLUMNS = ["name", "state", "when", "link"]
@@ -48,6 +50,9 @@ def _between(lo, hi):
 conf.define("pages.enabled", False, scope="personal", label="生成的页面",
             help="开着时，对话里扫描以后可以把结果保留成一个页面，左侧多一个标签。关着时左侧不出现这些标签。")
 conf.define("pages.max", 12, scope="personal", check=_between(1, 40), label="生成的页面：最多保留多少个")
+conf.define("pages.custom_kit_enabled", False, scope="personal", label="生成的页面：助手写的界面里的交互",
+            help="开着时，助手写的界面里可以用面板提供的筛选、排序、切换视图和触发按钮。界面里的脚本是面板自己的，助手不能写脚本。"
+                 "要「助手写的界面」也开着才生效。桌面壳里还没有验证过。")
 conf.define("pages.custom_enabled", False, scope="personal", label="生成的页面：助手写的界面",
             help="开着时，页面里可以有一块由助手现场写的界面。它只有结构和样式，不带脚本，放在隔离的框里，联不了网，里面没有能点的东西。")
 
@@ -212,27 +217,50 @@ def problem(decl):
     return ""
 
 
-# ---------- 助手写的界面（第一档：只有结构和样式，不带脚本）----------
+# ---------- 助手写的界面 ----------
 #
-# 这一块的内容是别人可以借助手的手写进来的东西，所以不靠「看它写了什么」来保证安全：页面把它放进不给任何权限的
-# 沙箱框里（脚本不运行、够不到外面的页面），框里的文档自带策略（不许联网、不许加载外面的任何东西）。
-# 这里的检查是第二道：只许用排版的标签和属性，不许出现任何地址。数据由后台填，填进去之前一律转义。
+# 这一块的内容是别人可以借助手的手写进来的东西。三道：
+# 一、页面把它放进沙箱框：够不到面板；不用交互时框不给任何权限，脚本不运行。
+# 二、框里的文档自带策略：不许联网、不许加载外面的任何东西；用交互时脚本只认面板自己那一段的内容摘要。
+# 三、后台读懂它以后自己重新写一遍（custom_canon），交给浏览器的只有重新写的这一份。
+#     预连接这类标签，前两道管不到，只有这一道在挡，所以不是「检查通过就原样放行」，而是只写出认得的东西。
+# 数据由后台填，填进去之前一律转义。
 
 CUSTOM_MAX, CUSTOM_HEIGHT = 20000, (120, 900)
 CUSTOM_TAGS = frozenset("div span p h1 h2 h3 h4 ul ol li table thead tbody tr th td b i strong em small br hr style section "
-                        "header footer code pre".split())
+                        "header footer code pre details summary".split())
+CUSTOM_VOID = frozenset(("br", "hr"))
 CUSTOM_ATTRS = frozenset(("class", "style", "title", "colspan", "rowspan"))
 CUSTOM_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:"
 CUSTOM_THEME_MARK = "<!--panel-colors-->"        # 页面把面板当前的文字颜色填到这里，框里的字才跟着主题走
 CUSTOM_STATE = {"success": "成功", "failure": "失败", "unstable": "不稳定", "aborted": "已中止", "running": "进行中",
                 "never": "还没有构建过", "": "还不知道"}
+# 交互的标记：助手在标签上写这些，面板自己的脚本看到了就在那里放控件。带名字的几种会写在卡片上
+KIT_NAMES = (("data-filter", "筛选"), ("data-search", "搜索"), ("data-sort", "排序"), ("data-count", "个数"),
+             ("data-views", "切换视图"), ("data-run", "触发按钮"))
+KIT_ATTRS = frozenset([k for k, _ in KIT_NAMES] + ["data-item", "data-view"])
+KIT_FILTERS, KIT_SORTS, KIT_VIEW_MAX = ("state", "project"), ("name", "state", "when"), 20
+# 标了 data-item 的元素，后台给它补上这个对象的几样数据，脚本靠它们筛选和排序。助手自己写的同名属性不认
+KIT_FILL = ("data-id", "data-state", "data-project", "data-name", "data-when", "data-number")
+KIT_ITEM_FILL = (' data-id="{{id}}" data-state="{{state_code}}" data-project="{{project}}" data-name="{{name}}" '
+                 'data-when="{{when}}" data-number="{{number}}"')
+KIT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "xkit", "frame.js")
+KIT_STYLE = (".kit-row{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:4px 0}"
+             ".kit-chip,.kit-btn{font:inherit;color:inherit;background:transparent;border:1px solid rgba(127,127,127,.5);"
+             "border-radius:999px;padding:2px 10px;cursor:pointer}.kit-btn{border-radius:6px}"
+             ".kit-on{background:rgba(127,127,127,.3);font-weight:600}"
+             ".kit-input{font:inherit;color:inherit;background:transparent;border:1px solid rgba(127,127,127,.5);"
+             "border-radius:6px;padding:2px 8px}")
 _ADDR = re.compile(r"url\s*\(|@import|expression\s*\(|javascript:|https?:|//", re.I)
 _ARGS = r'((?:\s+[a-z_]+="[^"{}]*")*)'
 _EACH = re.compile(r"\{\{#each objects" + _ARGS + r"\s*\}\}(.*?)\{\{/each\}\}", re.S)
 _IF = re.compile(r'\{\{#if\s+([a-z_]+)="([^"{}]*)"\s*\}\}(.*?)\{\{/if\}\}', re.S)
 _VAR = re.compile(r"\{\{\s*([a-z_]+)" + _ARGS + r"\s*\}\}")
 _ARG = re.compile(r'([a-z_]+)="([^"{}]*)"')
-ROW_FIELDS = ("name", "path", "project", "state", "state_code", "number", "when")
+_ODD = re.compile(r"<[!?]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_MARK = re.compile(r"\{\{[^{}]*\}\}")
+_PLAIN_VAR = re.compile(r"\{\{\s*[a-z_]+\s*\}\}")
+ROW_FIELDS = ("id", "name", "path", "project", "state", "state_code", "number", "when")
 TOP_FIELDS = ("title", "count")
 
 
@@ -247,32 +275,35 @@ def _rows(decl, states):
             continue
         s = (states or {}).get(o["id"]) or {}
         code = "" if "error" in s else "running" if s.get("building") else str(s.get("result") or "")
-        out.append({"name": o["name"], "path": o.get("path") or "顶层", "project": o.get("project") or "全局",
+        out.append({"id": o["id"], "name": o["name"], "path": o.get("path") or "顶层", "project": o.get("project") or "全局",
                     "state": CUSTOM_STATE.get(code, code), "state_code": code or "unknown",
                     "number": str(s.get("number") or ""), "when": str(s.get("when") or "")})
     return out
 
 
-def _match(row, args):
+def _match(row, args, force=False):
+    """这一行对不对得上条件。force 是检查时用的：条件写得对不对照样查，但结果一律算对得上。"""
+    ok = True
     for k, v in _ARG.findall(args or ""):
         if k == "state":                         # 状态可以写中文名，也可以写代号
-            if v not in (row["state"], row["state_code"]):
-                return False
+            ok = ok and v in (row["state"], row["state_code"])
         elif k not in row:
             raise _Unknown("{{… " + k + "=…}}")
-        elif row[k] != v:
-            return False
-    return True
+        else:
+            ok = ok and row[k] == v
+    return ok or force
 
 
-def _fill(text, decl, rows):
-    """把模板里的写法换成数据。数据填进去之前一律转义。遇到不认识的写法抛 _Unknown。"""
+def _fill(text, decl, rows, check=False):
+    """把模板里的写法换成数据。数据填进去之前一律转义。遇到不认识的写法抛 _Unknown。
+    check 为真是给检查用的：每个循环、每个判断里的内容都要出现在结果里，不管条件对不对得上。
+    不这样做的话，放在「条件对不上」的循环里的内容，检查就看不到。"""
     def each(m):
         out = []
         for row in rows:
-            if not _match(row, m.group(1)):
+            if not _match(row, m.group(1), check):
                 continue
-            body = _IF.sub(lambda i: i.group(3) if _match(row, f'{i.group(1)}="{i.group(2)}"') else "", m.group(2))
+            body = _IF.sub(lambda i: i.group(3) if _match(row, f'{i.group(1)}="{i.group(2)}"', check) else "", m.group(2))
             out.append(_VAR.sub(lambda v: _row_var(v, row), body))
         return "".join(out)
 
@@ -294,83 +325,223 @@ def _fill(text, decl, rows):
     return out
 
 
-class _Checker(HTMLParser):
-    def __init__(self):
+class _Canon(HTMLParser):
+    """边读边重新写。只写出认得的标签和属性；属性值一律加引号并转义；文字一律转义。"""
+
+    def __init__(self, kit, lenient):
         super().__init__(convert_charrefs=True)
-        self.bad, self.in_style = "", False
+        self.kit, self.lenient = kit, lenient
+        self.out, self.bad, self.in_style, self.tags, self.used = [], "", False, 0, set()
+
+    def fail(self, why):
+        self.bad = self.bad or why
+
+    def _value(self, v):
+        v = "" if v is None else v
+        if _ADDR.search(v):
+            self.fail("不许引用任何地址")
+        rest = _PLAIN_VAR.sub("", v)
+        if "{{" in rest or "}}" in rest:                 # 带条件的取值里有引号，放不进属性
+            self.fail("属性里只能用不带条件的取值，例如 {{state_code}}")
+        return _html.escape(v, quote=True)
+
+    def _kit_value(self, k, v):
+        v = (v or "").strip()
+        if k == "data-filter":
+            if v not in KIT_FILTERS:
+                self.fail("data-filter 只能是 " + " 或 ".join(KIT_FILTERS))
+        elif k == "data-sort":
+            words = v.split()
+            if not words or len(set(words)) != len(words) or any(w not in KIT_SORTS for w in words):
+                self.fail("data-sort 里只能写 " + "、".join(KIT_SORTS))
+            v = " ".join(words)
+        elif k == "data-view":
+            if not v or len(v) > KIT_VIEW_MAX or "{" in v or "}" in v:
+                self.fail(f"data-view 要有名字，最多 {KIT_VIEW_MAX} 个字，不能用取值")
+        else:
+            v = ""
+        return _html.escape(v, quote=True)
 
     def handle_starttag(self, tag, attrs):
+        self.tags += 1
         if tag not in CUSTOM_TAGS:
-            self.bad = self.bad or f"不能用 <{tag}>"
+            return self.fail(f"不能用 <{tag}>")
+        parts, item, seen = [], False, set()
         for k, v in attrs:
-            if k not in CUSTOM_ATTRS:
-                self.bad = self.bad or f"不能用属性 {k}"
-            elif v and _ADDR.search(v):
-                self.bad = self.bad or "不许引用任何地址"
+            if k in seen:
+                self.fail(f"属性 {k} 写了两次")
+            seen.add(k)
+            if k in CUSTOM_ATTRS:
+                parts.append(f' {k}="{self._value(v)}"')
+            elif k in KIT_ATTRS or k in KIT_FILL:
+                if not self.kit and not self.lenient:
+                    self.fail("界面里的交互没有开启，不能用 " + k)
+                if k in KIT_FILL:                        # 这几样由后台补，助手写的不认
+                    continue
+                value = self._kit_value(k, v)
+                self.used.add(k)
+                if self.kit:
+                    parts.append(f' {k}="{value}"')
+                    item = item or k == "data-item"
+            else:
+                self.fail(f"不能用属性 {k}")
+        self.out.append("<" + tag + "".join(parts) + (KIT_ITEM_FILL if item else "") + ">")
         self.in_style = tag == "style"
 
     handle_startendtag = handle_starttag
 
     def handle_endtag(self, tag):
+        self.tags += 1
+        if tag not in CUSTOM_TAGS or tag in CUSTOM_VOID:
+            return self.fail(f"不能用 </{tag}>")
+        self.out.append(f"</{tag}>")
         self.in_style = False
 
     def handle_data(self, data):
-        if self.in_style and _ADDR.search(data):
-            self.bad = self.bad or "不许引用任何地址"
+        if self.in_style:
+            if "<" in data:
+                self.fail("样式里不能有尖括号")
+            if _ADDR.search(data):
+                self.fail("不许引用任何地址")
+            if _MARK.search(data):
+                self.fail("样式里不能用取值")
+            # 样式里连着的两个花括号拆开写，免得被当成取值的写法
+            self.out.append(re.sub(r"\}(?=\})", "} ", re.sub(r"\{(?=\{)", "{ ", data)))
+            return
+        pos = 0
+        for m in _MARK.finditer(data):                   # 取值的写法原样保留，别的文字转义
+            self.out.append(_html.escape(data[pos:m.start()], quote=False))
+            if re.search(r"[<>&]", m.group(0)):
+                self.fail("取值的写法里不能有尖括号和 &")
+            self.out.append(m.group(0))
+            pos = m.end()
+        self.out.append(_html.escape(data[pos:], quote=False))
+
+    def handle_comment(self, data):
+        self.fail("不能用注释")
+
+    def unknown_decl(self, data):
+        self.fail("不能用文档声明")
 
     def handle_decl(self, decl):
-        self.bad = self.bad or "不能用文档声明"
+        self.fail("不能用文档声明")
 
     def handle_pi(self, data):
-        self.bad = self.bad or "不能用处理指令"
+        self.fail("不能用处理指令")
 
 
-def custom_problem(text):
-    """助手写的界面合不合规。合规返回空串。"""
+def custom_canon(text, kit=False, lenient=False):
+    """把助手写的内容重新写一遍。返回 (重新写的, 原因, 用了哪几种交互)；原因不为空就是不合规。
+    kit：认不认交互的标记。lenient 是显示时用的：交互没有开启时，标记不写出去，别的照旧，不算不合规。"""
     if not isinstance(text, str) or not text.strip():
-        return "要有内容"
+        return "", "要有内容", []
     if len(text) > CUSTOM_MAX:
-        return f"太长，最多 {CUSTOM_MAX} 个字"
+        return "", f"太长，最多 {CUSTOM_MAX} 个字", []
+    # 注释、声明这类写法，后台的解析和浏览器的解析对「到哪里结束」理解不一样，藏得住标签。一律不许
+    if _ODD.search(text):
+        return "", "不能用注释、声明和控制字符", []
+    c = _Canon(kit, lenient)
+    try:
+        c.feed(text)
+        c.close()
+    except Exception:
+        return "", "结构不完整", []
+    used = [label for attr, label in KIT_NAMES if attr in c.used]
+    if c.bad:
+        return "", c.bad, used
+    # 每一个尖括号都要是认出来的一个标签。有对不上的，就是有一段内容没看懂
+    if text.count("<") != c.tags:
+        return "", "尖括号只能用来写标签，文字里的要写成 &lt;", used
+    return "".join(c.out), "", used
+
+
+def custom_problem(text, kit=True):
+    """助手写的界面合不合规。合规返回空串。kit 为假时带交互标记的也算不合规。"""
+    out, why, used = custom_canon(text, kit=kit)
+    if why:
+        return why
     sample = [dict({k: "x" for k in ROW_FIELDS}, state_code="success")]
     try:
-        filled = _fill(text, {"title": "x"}, sample)
+        _fill(out, {"title": "x"}, sample, check=True)
     except _Unknown as ex:
+        if str(ex).startswith("{{id}}"):
+            return "data-item 只能用在循环里"
         return "有不认识的写法：" + str(ex)[:60]
-    chk = _Checker()
+    return ""
+
+
+def kit_enabled():
+    return bool(conf.get("pages.custom_enabled") and conf.get("pages.custom_kit_enabled"))
+
+
+_kit_cache = {}
+
+
+def kit_script():
+    """框里用的那段脚本和它的内容摘要。换行统一成 \\n：浏览器算摘要以前也会这样做，不统一的话摘要对不上，脚本就不运行。"""
     try:
-        chk.feed(filled)
-        chk.close()
-    except Exception:
-        return "结构不完整"
-    return chk.bad
+        stamp = os.path.getmtime(KIT_PATH)
+    except OSError:
+        return "", ""
+    if _kit_cache.get("stamp") != stamp:
+        with open(KIT_PATH, encoding="utf-8", newline="") as f:
+            js = f.read().lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+        if "</script" in js.lower():                     # 这段要整个放进一对脚本标签里
+            js = ""
+        _kit_cache.update(stamp=stamp, js=js, sum=base64.b64encode(hashlib.sha256(js.encode("utf-8")).digest()).decode("ascii"))
+    return _kit_cache["js"], _kit_cache["sum"]
 
 
-def render_custom(decl, states):
-    block = next((b for b in decl.get("blocks") or [] if b.get("type") == "custom"), None)
-    return _fill(block["html"], decl, _rows(decl, states)) if block else ""
+def _custom_block(decl):
+    return next((b for b in decl.get("blocks") or [] if b.get("type") == "custom"), None)
 
 
-def custom_document(decl, states):
-    """放进沙箱框的整份文档：先是策略，再是一份很小的底样式，最后是填好数据的内容。"""
+def render_custom(decl, states, kit=False):
+    """存着的是助手写的原文。每次显示都重新写一遍再填数据；重新写不出来的抛 _Unknown。"""
+    block = _custom_block(decl)
+    if not block:
+        return ""
+    out, why, _ = custom_canon(block["html"], kit=kit, lenient=True)
+    if why:
+        raise _Unknown(why)
+    return _fill(out, decl, _rows(decl, states))
+
+
+def custom_document(decl, states, kit=False):
+    """放进沙箱框的整份文档：先是策略，再是一份很小的底样式，然后是填好数据的内容。
+    kit 为真时末尾多一段面板自己的脚本，策略里写明脚本只认它的内容摘要。"""
+    js, digest = kit_script() if kit else ("", "")
+    kit = bool(kit and js)
+    csp = CUSTOM_CSP + (f"; script-src 'sha256-{digest}'" if kit else "")
     return ("<!doctype html><html><head><meta charset=\"utf-8\">"
-            f"<meta http-equiv=\"Content-Security-Policy\" content=\"{CUSTOM_CSP}\">"
+            f"<meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">"
             "<style>body{margin:0;padding:8px;font:13px/1.55 system-ui,sans-serif;color:#d9dee7;background:transparent}"
-            "table{border-collapse:collapse}td,th{padding:3px 8px;text-align:left}</style>" + CUSTOM_THEME_MARK + "</head><body>"
-            + render_custom(decl, states) + "</body></html>")
+            "table{border-collapse:collapse}td,th{padding:3px 8px;text-align:left}" + (KIT_STYLE if kit else "") + "</style>"
+            + CUSTOM_THEME_MARK + "</head><body>" + render_custom(decl, states, kit=kit)
+            + (f"<script>{js}</script>" if kit else "") + "</body></html>")
 
 
 def _custom_payload(decl, states):
-    block = next((b for b in decl.get("blocks") or [] if b.get("type") == "custom"), None)
+    """取页面的接口里「助手写的那一块」这一项。mode：static 框不给任何权限；kit 框只给运行脚本的权限。"""
+    block = _custom_block(decl)
     if not block:
         return None
     if not conf.get("pages.custom_enabled"):
         return {"off": True}
+    _, why, used = custom_canon(block["html"], kit=True)
+    if why:
+        return {"bad": True}
+    kit = bool(used) and kit_enabled() and bool(kit_script()[0])
     try:
-        return {"doc": custom_document(decl, states), "height": block.get("height") or CUSTOM_HEIGHT[0], "mark": CUSTOM_THEME_MARK,
-                "sum": hashlib.sha1(block["html"].encode("utf-8")).hexdigest()[:8]}
+        doc = custom_document(decl, states, kit=kit)
+    except _Unknown:
+        return {"bad": True}
     except Exception as ex:
         extend.note_error("pages:custom", ex)
-        return {"off": True}
+        return {"bad": True}
+    return {"doc": doc, "height": block.get("height") or CUSTOM_HEIGHT[0], "mark": CUSTOM_THEME_MARK,
+            "sum": hashlib.sha1(block["html"].encode("utf-8")).hexdigest()[:8],
+            "mode": "kit" if kit else "static", "uses": used, "kit_off": bool(used) and not kit}
 
 
 def set_custom(pid, text, height=None):
@@ -382,6 +553,9 @@ def set_custom(pid, text, height=None):
         return False, "没有这个页面"
     decl["blocks"] = [b for b in decl["blocks"] if b.get("type") != "custom"]
     if str(text or "").strip():
+        why = custom_problem(text, kit=kit_enabled())
+        if why:
+            return False, why
         decl["blocks"].append({"type": "custom", "html": text, "height": height or 320})
     ok, msg = save(decl)
     return ok, "" if ok else msg
@@ -541,7 +715,7 @@ def set_actions(pid, on):
     decl = get(pid)
     if not decl:
         return None, "没有这个页面"
-    decl["blocks"] = [b for b in decl["blocks"] if b.get("type") not in ONCE]
+    decl["blocks"] = [b for b in decl["blocks"] if b.get("type") not in ACTION_BLOCKS]    # 别的块（助手写的界面等）不动
     if on:
         decl["blocks"] += [{"type": "actions"}, {"type": "form"}]
     ok, msg = save(decl)
