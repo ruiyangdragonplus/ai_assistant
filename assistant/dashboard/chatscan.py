@@ -6,6 +6,7 @@
 - 保留页面、登记到档案是会改东西的工具，走卡片：卡片上逐项写明会放进去、会登记的是什么，使用者点了才做。
 """
 import copy
+import hashlib
 import re
 
 import chattools
@@ -98,6 +99,18 @@ def _page_decl(a, env):
     return rec, decl
 
 
+def page_preview(a, env, with_state=False):
+    """保留页面前的预览：按卡片的参数现拼一份声明，不保存。状态要另外要才取（会向来源发读请求）。
+    返回给页面画的那一份；不能预览时抛 Refuse。"""
+    rec, decl = _page_decl(a, env)
+    states = None
+    if with_state:
+        got = connect.state(rec["kind"], decl["objects"])
+        states = got["states"] if got["ok"] else {}
+    return {"page": decl, "origin": connect.origin(rec["kind"]), "projects": pages._projects(), "connect": connect.enabled(),
+            "states": states, "custom": None}
+
+
 def _page_card(a, env):
     rec, decl = _page_decl(a, env)
     objs = decl["objects"]
@@ -122,6 +135,62 @@ def _page_save(a, env):
     _, decl = _page_decl(a, env)
     ok, msg = pages.save(decl)
     return {"ok": ok, "msg": f"已保留，左侧多了一个标签「{decl['title']}」" if ok else msg}
+
+
+# ---------- 写界面 ----------
+
+CUSTOM_HELP = ("内容只能是结构和样式：div、span、p、h1 到 h4、ul、ol、li、table 那一套、b、i、small、br、hr、style；"
+               "属性只能用 class、style、title。不能有脚本、链接、图片、表单，不能出现任何地址。"
+               "数据用这几种写法取：{{title}} 页面标题；{{count}} 对象总数，{{count state=\"failure\"}} 某种状态的个数；"
+               "{{#each objects}}…{{/each}} 对每个对象重复一遍，里面能用 {{name}} {{path}} {{project}} {{state}} {{state_code}} "
+               "{{number}} {{when}}，可以加条件如 {{#each objects project=\"某项目\" state=\"failure\"}}；"
+               "循环里还能用 {{#if state=\"failure\"}}…{{/if}}。状态的代号有 success failure unstable aborted running never。")
+CUSTOM_HEAD = 300
+
+
+def _custom_target(a, env):
+    if not pages.enabled():
+        raise Refuse("页面没有开启")
+    if not conf.get("pages.custom_enabled"):
+        raise Refuse("助手写的界面没有开启。到档案页打开「生成的页面：助手写的界面」以后才能用")
+    decl = pages.get(a["page"])
+    if not decl:
+        raise Refuse("没有这个页面。先用「看页面」看看有哪些")
+    why = pages.custom_problem(a["html"])
+    if why:
+        raise Refuse("这段界面不合规：" + why)
+    return decl
+
+
+def custom_preview(a, env, with_state=False):
+    """「写界面」的卡片还没点的时候，看它放进页面以后的样子。不保存。"""
+    decl = copy.deepcopy(_custom_target(a, env))
+    decl["blocks"] = [b for b in decl["blocks"] if b.get("type") != "custom"]
+    decl["blocks"].append({"type": "custom", "html": a["html"], "height": a.get("height") or 320})
+    kind = decl["source"]["kind"]
+    states = None
+    if with_state:
+        got = connect.state(kind, decl["objects"])
+        states = got["states"] if got["ok"] else {}
+    return {"page": decl, "origin": connect.origin(kind), "projects": pages._projects(), "connect": connect.enabled(),
+            "states": states, "custom": pages._custom_payload(decl, states or {})}
+
+
+def _custom_card(a, env):
+    decl = _custom_target(a, env)
+    text = a["html"]
+    return {"title": "写界面：" + decl["title"], "button": "放进页面",
+            "lines": ["给页面：" + decl["title"],
+                      f"这一块是助手写的界面，共 {len(text)} 个字（摘要 {hashlib.sha1(text.encode('utf-8')).hexdigest()[:8]}）",
+                      "它放在隔离的框里：不带脚本，联不了网，里面没有能点的东西。页面原有的清单和按钮不受影响",
+                      ("开头：\n" if len(text) > CUSTOM_HEAD else "全文：\n") + text[:CUSTOM_HEAD],
+                      "页面上原来有这样一块的话会被换掉"]}
+
+
+def _custom_set(a, env):
+    _custom_target(a, env)
+    ok, msg = pages.set_custom(a["page"], a["html"], a.get("height"))
+    return {"ok": ok, "msg": "已放进页面，打开那个标签就能看到" if ok else msg}
 
 
 # ---------- 登记到档案 ----------
@@ -197,6 +266,12 @@ register("page_save", "保留页面", "把一次扫描的结果保留成一个�
              {"name": "note", "kind": "text", "label": "说明", "max": pages.NOTE_MAX},
              {"name": "actions", "kind": "choice", "label": "要不要触发按钮", "choices": ["off", "on"]}],
          _page_save, writes=True, preview=_page_card)
+register("page_custom", "写界面", "给一个已经保留的页面写一块自己排版的界面（看板、分栏、醒目的提示等）。page 用「看页面」结果里的编号。"
+         + CUSTOM_HELP, [
+             {"name": "page", "kind": "text", "label": "页面的编号", "required": True, "max": 40},
+             {"name": "html", "kind": "text", "label": "界面的内容", "required": True, "max": pages.CUSTOM_MAX},
+             {"name": "height", "kind": "int", "label": "高度", "min": pages.CUSTOM_HEIGHT[0], "max": pages.CUSTOM_HEIGHT[1]}],
+         _custom_set, writes=True, preview=_custom_card)
 register("archive_add", "登记到档案", "把一次扫描里的构建任务登记进一个项目的档案，登记以后标准操作才有任务可选。"
          "不给 match 时登记自动归到这个项目的那些；给了 match 就登记名字包含它的。kind 是性质，使用者没说就不要填。", [
              _SCAN, dict(_PROJECT, required=True), _MATCH,

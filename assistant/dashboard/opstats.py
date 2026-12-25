@@ -82,9 +82,14 @@ def _lookback_s():
     return _conf("stats.lookback_days", 120) * DAY_S
 
 
+def _is_chat(e):
+    return str(e.get("item") or "").startswith(oplog.CHAT_PREFIX)
+
+
 def _fold(events):
-    """折叠成事项。助手触发构建后多久之内的同名构建算助手的，是旁观采集那个模块登记的配置。"""
-    return list(oplog.fold(events, build_match_s=_conf("observe.build_match_min", 30) * 60).values())
+    """折叠成事项。助手触发构建后多久之内的同名构建算助手的，是旁观采集那个模块登记的配置。对话那一种不在这里面。"""
+    return list(oplog.fold([e for e in events if not _is_chat(e)],
+                           build_match_s=_conf("observe.build_match_min", 30) * 60).values())
 
 
 def _manual(it):
@@ -134,6 +139,10 @@ def compute(start_ts, end_ts, events=None):
         events = oplog.load(start_ts - _lookback_s(), end_ts)
     # 只用这一周结束之前的事件：重算过去的某一周，结果不受之后发生的事影响
     events = [e for e in events if _is_num(e.get("ts")) and e["ts"] < end_ts]
+    # 对话单独算：它没有「做完」，混进来会把完成几件、还开着几件、花费这些数冲大
+    talk = [e for e in events if _is_chat(e)]
+    events = [e for e in events if not _is_chat(e)]
+    talk_acts = [e for e in talk if e.get("ev") == "act" and e["ts"] >= start_ts]
     items = _fold(events)
 
     def in_week(ts):
@@ -232,6 +241,8 @@ def compute(start_ts, end_ts, events=None):
         "top_manual": [{"kind": k[0], "project": k[1], "op": k[2], "items": n}
                        for k, n in sorted(manual_groups.items(), key=lambda kv: (-kv[1], kv[0]))[:TOP_N]],
         "items": {"closed": len(closed), "open": sum(1 for it in items if it["status"] == "open")},
+        "chat": {"chats": len({e["item"] for e in talk_acts}), "turns": len(talk_acts),
+                 "cost": round(sum((float(e.get("cost") or 0) for e in talk_acts), 0.0), 4)},
     }
 
 

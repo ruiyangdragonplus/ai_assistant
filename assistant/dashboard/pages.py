@@ -13,8 +13,11 @@
 - 这里的接口都是使用者在自己的页面上直接点的，只改页面自己的声明，不改档案，不向来源发写请求。
 """
 import copy
+import hashlib
+import html as _html
 import os
 import re
+from html.parser import HTMLParser
 import secrets
 import time
 
@@ -28,8 +31,8 @@ import store
 
 OFF_MSG = "页面没有开启"
 DIR_NAME = "pages"
-BLOCKS = ("summary", "objects", "links", "note", "actions", "form")
-ONCE = ("actions", "form")              # 这两种块各自最多一个。actions：登记过的对象旁边有触发按钮；form：触发前可以改参数
+BLOCKS = ("summary", "objects", "links", "note", "actions", "form", "custom")
+ONCE = ("actions", "form", "custom")              # 这两种块各自最多一个。actions：登记过的对象旁边有触发按钮；form：触发前可以改参数
 JOB_KIND_NAMES = {"daily": "日常", "release": "发布", "submit": "提审"}
 COLUMNS = ("name", "state", "when", "link", "path")
 DEFAULT_COLUMNS = ["name", "state", "when", "link"]
@@ -45,6 +48,8 @@ def _between(lo, hi):
 conf.define("pages.enabled", False, scope="personal", label="生成的页面",
             help="开着时，对话里扫描以后可以把结果保留成一个页面，左侧多一个标签。关着时左侧不出现这些标签。")
 conf.define("pages.max", 12, scope="personal", check=_between(1, 40), label="生成的页面：最多保留多少个")
+conf.define("pages.custom_enabled", False, scope="personal", label="生成的页面：助手写的界面",
+            help="开着时，页面里可以有一块由助手现场写的界面。它只有结构和样式，不带脚本，放在隔离的框里，联不了网，里面没有能点的东西。")
 
 
 def enabled():
@@ -183,6 +188,13 @@ def problem(decl):
                 return "不认识的列。能选的是：" + "、".join(COLUMNS)
             if b.get("group_by", "project") not in GROUPS:
                 return "分组只能是按项目或者不分组"
+        elif t == "custom":
+            why = custom_problem(b.get("html"))
+            if why:
+                return "助手写的界面不合规：" + why
+            h = b.get("height", CUSTOM_HEIGHT[0])
+            if not isinstance(h, int) or isinstance(h, bool) or not CUSTOM_HEIGHT[0] <= h <= CUSTOM_HEIGHT[1]:
+                return f"助手写的界面的高度要在 {CUSTOM_HEIGHT[0]} 到 {CUSTOM_HEIGHT[1]} 之间"
         elif t == "note":
             if not isinstance(b.get("text"), str) or not 1 <= len(b["text"]) <= NOTE_MAX:
                 return f"说明要有文字，最多 {NOTE_MAX} 个字"
@@ -198,6 +210,191 @@ def problem(decl):
                 if not _own(it.get("url"), origin):
                     return f"链接「{it['text'][:40]}」的地址不属于这个来源"
     return ""
+
+
+# ---------- 助手写的界面（第一档：只有结构和样式，不带脚本）----------
+#
+# 这一块的内容是别人可以借助手的手写进来的东西，所以不靠「看它写了什么」来保证安全：页面把它放进不给任何权限的
+# 沙箱框里（脚本不运行、够不到外面的页面），框里的文档自带策略（不许联网、不许加载外面的任何东西）。
+# 这里的检查是第二道：只许用排版的标签和属性，不许出现任何地址。数据由后台填，填进去之前一律转义。
+
+CUSTOM_MAX, CUSTOM_HEIGHT = 20000, (120, 900)
+CUSTOM_TAGS = frozenset("div span p h1 h2 h3 h4 ul ol li table thead tbody tr th td b i strong em small br hr style section "
+                        "header footer code pre".split())
+CUSTOM_ATTRS = frozenset(("class", "style", "title", "colspan", "rowspan"))
+CUSTOM_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:"
+CUSTOM_THEME_MARK = "<!--panel-colors-->"        # 页面把面板当前的文字颜色填到这里，框里的字才跟着主题走
+CUSTOM_STATE = {"success": "成功", "failure": "失败", "unstable": "不稳定", "aborted": "已中止", "running": "进行中",
+                "never": "还没有构建过", "": "还不知道"}
+_ADDR = re.compile(r"url\s*\(|@import|expression\s*\(|javascript:|https?:|//", re.I)
+_ARGS = r'((?:\s+[a-z_]+="[^"{}]*")*)'
+_EACH = re.compile(r"\{\{#each objects" + _ARGS + r"\s*\}\}(.*?)\{\{/each\}\}", re.S)
+_IF = re.compile(r'\{\{#if\s+([a-z_]+)="([^"{}]*)"\s*\}\}(.*?)\{\{/if\}\}', re.S)
+_VAR = re.compile(r"\{\{\s*([a-z_]+)" + _ARGS + r"\s*\}\}")
+_ARG = re.compile(r'([a-z_]+)="([^"{}]*)"')
+ROW_FIELDS = ("name", "path", "project", "state", "state_code", "number", "when")
+TOP_FIELDS = ("title", "count")
+
+
+class _Unknown(ValueError):
+    pass
+
+
+def _rows(decl, states):
+    out = []
+    for o in decl["objects"]:
+        if o.get("hidden"):
+            continue
+        s = (states or {}).get(o["id"]) or {}
+        code = "" if "error" in s else "running" if s.get("building") else str(s.get("result") or "")
+        out.append({"name": o["name"], "path": o.get("path") or "顶层", "project": o.get("project") or "全局",
+                    "state": CUSTOM_STATE.get(code, code), "state_code": code or "unknown",
+                    "number": str(s.get("number") or ""), "when": str(s.get("when") or "")})
+    return out
+
+
+def _match(row, args):
+    for k, v in _ARG.findall(args or ""):
+        if k == "state":                         # 状态可以写中文名，也可以写代号
+            if v not in (row["state"], row["state_code"]):
+                return False
+        elif k not in row:
+            raise _Unknown("{{… " + k + "=…}}")
+        elif row[k] != v:
+            return False
+    return True
+
+
+def _fill(text, decl, rows):
+    """把模板里的写法换成数据。数据填进去之前一律转义。遇到不认识的写法抛 _Unknown。"""
+    def each(m):
+        out = []
+        for row in rows:
+            if not _match(row, m.group(1)):
+                continue
+            body = _IF.sub(lambda i: i.group(3) if _match(row, f'{i.group(1)}="{i.group(2)}"') else "", m.group(2))
+            out.append(_VAR.sub(lambda v: _row_var(v, row), body))
+        return "".join(out)
+
+    def _row_var(v, row):
+        if v.group(1) not in ROW_FIELDS or v.group(2).strip():
+            raise _Unknown(v.group(0))
+        return _html.escape(row[v.group(1)])
+
+    def top(v):
+        if v.group(1) == "title" and not v.group(2).strip():
+            return _html.escape(decl.get("title") or "")
+        if v.group(1) == "count":
+            return str(len([r for r in rows if _match(r, v.group(2))]))
+        raise _Unknown(v.group(0))
+
+    out = _VAR.sub(top, _EACH.sub(each, text))
+    if "{{" in out or "}}" in out:
+        raise _Unknown(out[out.find("{{") if "{{" in out else out.find("}}"):][:40])
+    return out
+
+
+class _Checker(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.bad, self.in_style = "", False
+
+    def handle_starttag(self, tag, attrs):
+        if tag not in CUSTOM_TAGS:
+            self.bad = self.bad or f"不能用 <{tag}>"
+        for k, v in attrs:
+            if k not in CUSTOM_ATTRS:
+                self.bad = self.bad or f"不能用属性 {k}"
+            elif v and _ADDR.search(v):
+                self.bad = self.bad or "不许引用任何地址"
+        self.in_style = tag == "style"
+
+    handle_startendtag = handle_starttag
+
+    def handle_endtag(self, tag):
+        self.in_style = False
+
+    def handle_data(self, data):
+        if self.in_style and _ADDR.search(data):
+            self.bad = self.bad or "不许引用任何地址"
+
+    def handle_decl(self, decl):
+        self.bad = self.bad or "不能用文档声明"
+
+    def handle_pi(self, data):
+        self.bad = self.bad or "不能用处理指令"
+
+
+def custom_problem(text):
+    """助手写的界面合不合规。合规返回空串。"""
+    if not isinstance(text, str) or not text.strip():
+        return "要有内容"
+    if len(text) > CUSTOM_MAX:
+        return f"太长，最多 {CUSTOM_MAX} 个字"
+    sample = [dict({k: "x" for k in ROW_FIELDS}, state_code="success")]
+    try:
+        filled = _fill(text, {"title": "x"}, sample)
+    except _Unknown as ex:
+        return "有不认识的写法：" + str(ex)[:60]
+    chk = _Checker()
+    try:
+        chk.feed(filled)
+        chk.close()
+    except Exception:
+        return "结构不完整"
+    return chk.bad
+
+
+def render_custom(decl, states):
+    block = next((b for b in decl.get("blocks") or [] if b.get("type") == "custom"), None)
+    return _fill(block["html"], decl, _rows(decl, states)) if block else ""
+
+
+def custom_document(decl, states):
+    """放进沙箱框的整份文档：先是策略，再是一份很小的底样式，最后是填好数据的内容。"""
+    return ("<!doctype html><html><head><meta charset=\"utf-8\">"
+            f"<meta http-equiv=\"Content-Security-Policy\" content=\"{CUSTOM_CSP}\">"
+            "<style>body{margin:0;padding:8px;font:13px/1.55 system-ui,sans-serif;color:#d9dee7;background:transparent}"
+            "table{border-collapse:collapse}td,th{padding:3px 8px;text-align:left}</style>" + CUSTOM_THEME_MARK + "</head><body>"
+            + render_custom(decl, states) + "</body></html>")
+
+
+def _custom_payload(decl, states):
+    block = next((b for b in decl.get("blocks") or [] if b.get("type") == "custom"), None)
+    if not block:
+        return None
+    if not conf.get("pages.custom_enabled"):
+        return {"off": True}
+    try:
+        return {"doc": custom_document(decl, states), "height": block.get("height") or CUSTOM_HEIGHT[0], "mark": CUSTOM_THEME_MARK,
+                "sum": hashlib.sha1(block["html"].encode("utf-8")).hexdigest()[:8]}
+    except Exception as ex:
+        extend.note_error("pages:custom", ex)
+        return {"off": True}
+
+
+def set_custom(pid, text, height=None):
+    """放进、换掉或者拿掉（给空的）页面里助手写的那一块。返回 (成不成, 原因)。"""
+    if not conf.get("pages.custom_enabled"):
+        return False, "助手写的界面没有开启"
+    decl = get(pid)
+    if not decl:
+        return False, "没有这个页面"
+    decl["blocks"] = [b for b in decl["blocks"] if b.get("type") != "custom"]
+    if str(text or "").strip():
+        decl["blocks"].append({"type": "custom", "html": text, "height": height or 320})
+    ok, msg = save(decl)
+    return ok, "" if ok else msg
+
+
+def drop_custom(pid):
+    """拿掉页面里助手写的那一块。开关关着也能拿掉。"""
+    decl = get(pid)
+    if not decl:
+        return False, "没有这个页面"
+    decl["blocks"] = [b for b in decl["blocks"] if b.get("type") != "custom"]
+    ok, msg = save(decl)
+    return ok, "" if ok else msg
 
 
 # ---------- 存取 ----------
@@ -518,7 +715,7 @@ def _off():
 
 def _page(decl, **more):
     return dict({"ok": True, "enabled": True, "page": decl, "origin": connect.origin(decl["source"]["kind"]),
-                 "projects": _projects(), "connect": connect.enabled()}, **more)
+                 "projects": _projects(), "connect": connect.enabled(), "custom": _custom_payload(decl, {})}, **more)
 
 
 def _no():
@@ -549,7 +746,8 @@ def api_state(query, body):
         return _no()
     objs = [o for o in decl["objects"] if not o.get("hidden") and not o.get("gone")]
     r = connect.state(decl["source"]["kind"], objs, force=bool(body.get("force")))
-    return 200, {"ok": r["ok"], "enabled": True, "msg": r["msg"], "states": r["states"], "ts": r["ts"]}
+    return 200, {"ok": r["ok"], "enabled": True, "msg": r["msg"], "states": r["states"], "ts": r["ts"],
+                 "custom": _custom_payload(decl, r["states"])}
 
 
 @extend.route("POST", "/api/x/pages/rescan")
@@ -579,6 +777,16 @@ def api_delete(query, body):
         return _off()
     ok, msg = delete(str(body.get("id") or ""))
     return 200, {"ok": ok, "enabled": True, "msg": msg}
+
+
+@extend.route("POST", "/api/x/pages/custom_drop")
+def api_custom_drop(query, body):
+    """只能拿掉。放进去和换掉只走对话里的卡片。"""
+    if not enabled():
+        return _off()
+    ok, msg = drop_custom(str(body.get("id") or ""))
+    decl = get(str(body.get("id") or ""))
+    return 200, (_page(decl) if ok and decl else {"ok": False, "enabled": True, "msg": msg})
 
 
 @extend.route("GET", "/api/x/pages/actions")

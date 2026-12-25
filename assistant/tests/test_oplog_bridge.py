@@ -319,3 +319,46 @@ class TestUpstreamAssumptions(Base):
 
     def test_done_condition_matches_engine(self):
         self.assertIn('finished = done.get("merge") or (t["source"] in ("build", "res") and (done.get("push") or (', self._src("autorun.py"))
+
+
+class TestViaChat(Base):
+    """经面板里的对话做的动作，来源记成「打字」；从面板上点的仍然是「按钮」。"""
+
+    def srcs(self, key="ticket:DEMO-1"):
+        return [(e["ev"], e.get("by") or "", e.get("src") or "") for e in oplog.load() if e.get("item") == key and e["ev"] in ("open", "intervene")]
+
+    def test_task_dispatched_from_chat_opens_as_typed(self):
+        self.run_lines([line("T1", "create", "10:00:00")], {"T1": task(meta={"via": "chat"})})
+        self.run_lines([line("T2", "create", "10:00:00")], {"T2": task("T2", ref="DEMO-2")})
+        self.assertEqual((self.srcs()[0], self.srcs("ticket:DEMO-2")[0]), (("open", "", "text"), ("open", "", "button")))
+
+    def test_marker_makes_the_next_intervention_typed(self):
+        self.run_lines([line("T1", "create", "10:00:00"), line("T1", "round", "10:05:00"),
+                        line("T1", "via", "10:10:00", "chat"), line("T1", "feedback", "10:10:01", "方向不对"),
+                        line("T1", "round", "10:15:00"),
+                        line("T1", "feedback", "10:30:00", "从面板上点的")], {"T1": task()})
+        self.assertEqual(self.srcs()[1:], [("intervene", "rework", "text"), ("intervene", "rework", "button")])
+
+    def test_marker_expires_and_makes_no_event_of_its_own(self):
+        self.run_lines([line("T1", "create", "10:00:00"), line("T1", "via", "10:10:00", "chat"),
+                        line("T1", "reject", "10:10:30", "半分钟以后从面板上点的")], {"T1": task()})
+        self.assertEqual(self.srcs()[1:], [("intervene", "abandon", "button")])
+        self.assertEqual(len([e for e in oplog.load() if e.get("item") == "ticket:DEMO-1"]), 3)     # 开始、介入、结束；标记不算
+
+    def test_marker_only_counts_once(self):
+        self.run_lines([line("T1", "create", "10:00:00"), line("T1", "via", "10:10:00", "chat"),
+                        line("T1", "desktop_start", "10:10:01"), line("T1", "wt_changed", "10:10:02")], {"T1": task()})
+        self.assertEqual(self.srcs()[1:], [("intervene", "takeover", "text"), ("intervene", "edit", "button")])
+
+    def test_confirm_start_and_approve_from_chat(self):
+        self.run_lines([line("T1", "create", "10:00:00"), line("T1", "authorize", "10:01:00", auth("start", "chat")),
+                        line("T1", "start_confirm", "10:01:00"), line("T1", "round", "10:05:00"),
+                        line("T1", "authorize", "10:20:00", auth("accept", "chat")), line("T1", "merge", "10:20:01")],
+                       {"T1": task(auto=True, status="done")})
+        self.assertEqual(self.srcs()[1:], [("intervene", "confirm_start", "text"), ("intervene", "approve", "text")])
+
+    def test_panel_still_counts_as_button(self):
+        self.run_lines([line("T1", "create", "10:00:00"), line("T1", "authorize", "10:01:00", auth("start", "panel")),
+                        line("T1", "start_confirm", "10:01:00"),
+                        line("T1", "authorize", "10:20:00", auth("accept", "panel"))], {"T1": task(auto=True)})
+        self.assertEqual(self.srcs()[1:], [("intervene", "confirm_start", "button"), ("intervene", "approve", "button")])

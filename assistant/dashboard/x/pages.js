@@ -144,8 +144,55 @@
     }, RUN_POLL_MS);
   }
 
+  // 助手写的界面放在不给任何权限的沙箱框里：里面的脚本不运行，够不到面板，框里的文档自带「不许联网」的策略。
+  // 另外给面板自己加一条策略：框里只能是面板自己的内容。这样框里的东西即使被人点了，也去不了外面的地址。
+  // 这条策略加上以后对整个面板生效，直到刷新；面板自己的框（周报）指向的是本站，不受影响。
+  var framePolicy = false;
+  function guardFrames() {
+    if (framePolicy) return;
+    framePolicy = true;
+    document.head.appendChild(el("meta", { "http-equiv": "Content-Security-Policy", content: "frame-src 'self'" }));
+  }
+
+  function dropCustom(id) {
+    post("custom_drop", { id: id }).then(function (r) {
+      var S = P[id];
+      if (!S) return;
+      if (r && r.ok) { take(S, r); S.note = "已拿掉助手写的那一块"; }
+      else S.note = "没有拿掉：" + ((r && r.msg) || "原因不明");
+      draw(id);
+    });
+  }
+
+  function drawCustom(id, S) {
+    var c = S.custom;
+    if (!c) return null;
+    var drop = S.readonly ? null : el("button", { cls: "x-link", type: "button", text: "拿掉这一块", onclick: function () { dropCustom(id); } });
+    if (c.off) {
+      return el("div", { cls: "x-pg-dim" }, [
+        el("span", { text: "这里有一块助手写的界面，现在没有开启，所以不显示。到档案页打开「生成的页面：助手写的界面」就能看到。" }), drop]);
+    }
+    guardFrames();
+    var ink = getComputedStyle(document.body).color || "";
+    var doc = String(c.doc || "");
+    if (c.mark && /^rgba?\([\d., ]+\)$/.test(ink)) doc = doc.replace(c.mark, "<style>body{color:" + ink + "}</style>");
+    var frame = document.createElement("iframe");
+    frame.className = "x-pg-frame";
+    frame.setAttribute("sandbox", "");
+    frame.setAttribute("referrerpolicy", "no-referrer");
+    frame.setAttribute("title", "助手写的界面");
+    frame.style.height = (c.height || 320) + "px";
+    frame.srcdoc = doc;
+    return el("div", { cls: "x-pg-custom" }, [
+      el("div", { cls: "x-pg-custom-tag" }, [el("span", { text: "以下是助手写的界面 · 只能看，里面没有能点的东西" }), drop]),
+      frame,
+      el("div", { cls: "x-pg-custom-tag", text: "以上是助手写的界面" })
+    ]);
+  }
+
   function take(S, r) {
     S.err = "";
+    S.custom = r.custom || null;
     S.decl = r.page;
     S.origin = r.origin || "";
     S.projects = r.projects || [];
@@ -160,7 +207,7 @@
     draw(id);
     return post("state", { id: id, force: !!force }).then(function (r) {
       S.loading = false;
-      if (r && r.ok) { S.states = r.states || {}; S.ts = r.ts || 0; S.stateNote = ""; }
+      if (r && r.ok) { S.states = r.states || {}; S.ts = r.ts || 0; S.stateNote = ""; if (r.custom) S.custom = r.custom; }
       else S.stateNote = (r && r.msg) || "状态取不到";
       draw(id);
     });
@@ -208,7 +255,7 @@
   }
 
   function visible(S) {
-    var top = typeof X.project === "function" ? X.project() : "";
+    var top = S.readonly ? "" : (typeof X.project === "function" ? X.project() : "");
     return (S.decl.objects || []).filter(function (o) { return !o.hidden && (!top || (o.project || "") === top); });
   }
 
@@ -223,6 +270,13 @@
 
   function drawHead(id, S) {
     var d = S.decl;
+    if (S.readonly) {                     // 预览：没有会改东西的按钮。状态要点了才向来源取
+      var kids0 = [el("span", { cls: "x-pg-title", text: d.title }), el("span", { cls: "x-pg-dim", text: "预览：保留以后就是这个样子" })];
+      if (typeof S.onState === "function" && !S.got) {
+        kids0.push(el("button", { cls: "btn sm ghost", type: "button", text: "取状态", title: "向来源读一次这些任务最近的构建结果", onclick: S.onState }));
+      }
+      return el("div", { cls: "x-pg-head" }, kids0);
+    }
     var btn = function (text, fn, cls) { return el("button", { cls: cls || "btn sm", type: "button", text: text, disabled: !!S.loading, onclick: fn }); };
     var del = btn("删除", function () {
       if (S.sure) return remove(id);
@@ -359,6 +413,11 @@
   }
 
   function drawRow(id, S, o, cols) {
+    if (S.readonly) {
+      return [el("div", { cls: "x-pg-line" }, cols.map(function (c) {
+        return el("div", { cls: "x-pg-c x-pg-c-" + c }, [cell(S, o, c)]);
+      }).concat([el("div", { cls: "x-pg-c x-pg-c-tail" }, [el("span", { cls: "x-pg-dim", text: o.project || "全局" })])]))];
+    }
     var sel = el("select", { cls: "select x-pg-proj", title: "这个对象属于哪个项目", onchange: function () { change(id, { object: o.id, project: sel.value }); } },
       [el("option", { value: "", text: "全局" })].concat((S.projects || []).map(function (p) { return el("option", { value: p, text: p }); })));
     sel.value = o.project || "";
@@ -408,6 +467,11 @@
   function draw(id) {
     var S = P[id];
     if (!S || !S.root) return;
+    paint(id, S);
+  }
+
+  // 按一份声明把页面画进 S.root。正式的页面和对话页里的预览用的是同一段
+  function paint(id, S) {
     S.root.textContent = "";
     if (!S.decl) { S.root.appendChild(el("div", { cls: "x-pg-dim", text: S.err || "正在读取…" })); return; }
     S.proj = typeof X.project === "function" ? X.project() : "";
@@ -423,11 +487,12 @@
       if (b.type === "summary") S.root.appendChild(drawSummary(S));
       else if (b.type === "objects") S.root.appendChild(drawObjects(id, S, b));
       else if (b.type === "note") S.root.appendChild(el("div", { cls: "x-pg-notetext", text: b.text || "" }));
+      else if (b.type === "custom") { var cu = drawCustom(id, S); if (cu) S.root.appendChild(cu); }
       else if (b.type === "links") {
         S.root.appendChild(el("div", { cls: "x-pg-links" }, (b.items || []).map(function (it) { return X.extlink(it.text, it.url, S.origin); })));
       }
     });
-    var hid = drawHidden(id, S);
+    var hid = S.readonly ? null : drawHidden(id, S);
     if (hid) S.root.appendChild(hid);
   }
 
@@ -446,6 +511,12 @@
     if (S.decl && (top !== S.proj || S.stale)) softDraw(id);
   }
 
-  X.pages = { reload: reload };
+  // 给对话页用：按一份还没保存的声明画出只读的样子。payload 是后台预览接口给的那一份
+  function preview(box, payload, onState) {
+    paint("preview", { root: box, decl: payload.page, origin: payload.origin || "", projects: payload.projects || [],
+      states: payload.states || {}, got: !!payload.states, readonly: true, onState: onState, custom: payload.custom || null });
+  }
+
+  X.pages = { reload: reload, preview: preview };
   reload();
 })();

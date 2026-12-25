@@ -20,7 +20,7 @@ CATS = {"req": "钉钉新需求", "jira": "新 Jira 单", "build": "构建失败
 CAT_SWITCH = {"req": "auto_req", "jira": "auto_jira", "build": "auto_build", "reopen": "auto_reopen"}
 MODE_NAMES = {"off": "不接", "confirm": "接单，我确认后开工", "auto": "接单并自动开工"}
 GATES = {"start": "开工", "accept": "验收", "reply": "回群", "settings": "修改授权"}
-VIAS = {"card": "钉钉卡片", "panel": "电脑面板", "auto": "按预先授权自动执行"}
+VIAS = {"card": "钉钉卡片", "panel": "电脑面板", "chat": "面板里的对话", "auto": "按预先授权自动执行"}
 
 
 def choices(action):

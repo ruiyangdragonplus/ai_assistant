@@ -5,6 +5,8 @@
   状态不对，抛 chattools.Refuse，原因会原样显示。执行前 preview 会再跑一遍。
 - 后台的入口从扩展点 extend.CTX 上取，不直接 import server。入口里原有的校验照旧生效，这里的检查只是提前说明原因。
 """
+import json
+
 import chattools
 import conf
 import extend
@@ -16,6 +18,13 @@ import replypolicy
 register = chattools.register
 SCOPE_NAMES = {"personal": "个人", "project": "项目"}
 OWN_PREFIX = "chat."            # 对话自己的设置不能在对话里改：被带偏的模型不该能提出放宽自己的上限
+# 这几项决定「能不能做、要不要确认」。让模型能提出改它们，等于让模型能提出「以后这件事不用问我」。
+LOCKED = {"commands": "登记的命令决定助手能运行什么，请到档案页改",
+          "ops.auto": "把一个操作升成自动有专门的一步",
+          "jenkins.jobs": "构建任务用「登记到档案」来加；要改已有的请到档案页",
+          "schedule.items": "定时任务请到它自己的页面改"}
+GROW_ONLY = ("ops.always_confirm",)      # 清单只能加项，不能减：减了就是少确认
+DIFF_MAX = 12
 TEXT_LEN, TITLE_LEN, PROMPT_LEN, REPLY_LEN = 1000, 60, 2000, 2000
 SNOOZE_DEFAULT_MIN = 60
 
@@ -30,6 +39,12 @@ def _entry(name):
     if not extend.CTX.has(name):
         raise Refuse("这个功能后台没有接上，现在做不了")
     return getattr(extend.CTX, name)
+
+
+def _auto():
+    """任务引擎的入口。从这里调的都带上「从对话来」，流水里来源记成打字而不是按钮。"""
+    api = _entry("auto_api")
+    return lambda action, body: api(action, dict(body, via="chat"))
 
 
 def _ret(got, done=""):
@@ -76,6 +91,10 @@ def _conf_target(a, env, need_value):
         raise Refuse("没有这个设置：" + key)
     if key.startswith(OWN_PREFIX):
         raise Refuse("对话自己的设置不能在对话里改，请到档案页改")
+    if key in LOCKED:
+        raise Refuse(f"「{d['label']}」不能在对话里改：{LOCKED[key]}")
+    if key in GROW_ONLY and not need_value:
+        raise Refuse(f"「{d['label']}」只能加项，不能恢复成空的")
     if scope == "project" and not project:
         raise Refuse("要改项目这一层的设置，得说明是哪个项目")
     value = a.get("value")
@@ -83,7 +102,9 @@ def _conf_target(a, env, need_value):
         if isinstance(value, str):      # 模型把数字、是否写成了文字时，按这一项的类型认一下；认不出的原样交给配置系统去拒绝
             low = value.strip().lower()
             try:
-                if d["kind"] == "int":
+                if d["kind"] in ("list", "dict"):
+                    value = json.loads(value)
+                elif d["kind"] == "int":
                     value = int(low)
                 elif d["kind"] == "float":
                     value = float(low)
@@ -94,7 +115,29 @@ def _conf_target(a, env, need_value):
         why = conf.problem(scope, key, value, project or None)
         if why:
             raise Refuse(why)
+        if key in GROW_ONLY and not set(_keys(d["value"])) <= set(_keys(value)):
+            raise Refuse(f"「{d['label']}」只能加项，不能去掉已有的。要去掉请到档案页改")
     return d, scope, project, value
+
+
+def _keys(v):
+    return [json.dumps(x, ensure_ascii=False, sort_keys=True) for x in v] if isinstance(v, list) else []
+
+
+def _diff(old, new):
+    """清单或键值表改了什么：一行一处。两边不是同一种形状时返回空（按整体从什么改成什么写）。"""
+    out = []
+    if isinstance(old, dict) and isinstance(new, dict):
+        out += [f"加：{k} = {_show(new[k])}" for k in new if k not in old]
+        out += [f"去掉：{k}（原来是 {_show(old[k])}）" for k in old if k not in new]
+        out += [f"改：{k}：{_show(old[k])} → {_show(new[k])}" for k in new if k in old and old[k] != new[k]]
+    elif isinstance(old, list) and isinstance(new, list):
+        was, now = _keys(old), _keys(new)
+        out += [f"加：{_show(x)}" for x, k in zip(new, now) if k not in was]
+        out += [f"去掉：{_show(x)}" for x, k in zip(old, was) if k not in now]
+        if not out and was != now:
+            out.append("内容一样，顺序变了")
+    return out
 
 
 def _where(scope, project):
@@ -103,9 +146,16 @@ def _where(scope, project):
 
 def _conf_set_card(a, env):
     d, scope, project, value = _conf_target(a, env, True)
+    head = [f"设置：{d['label']}（{d['key']}）", d["help"]]
+    if isinstance(value, (list, dict)) and type(value) is type(d["value"]):     # 清单和键值表：写差别，不写整个值
+        if value == d["value"]:
+            raise Refuse("和现在的值一样，不用改")
+        diff = _diff(d["value"], value)
+        if len(diff) > DIFF_MAX:
+            diff = diff[:DIFF_MAX] + [f"还有 {len(diff) - DIFF_MAX} 处改动没有列出", "改动太多，建议到档案页改"]
+        return {"title": "改设置：" + d["label"], "lines": head + diff + [_where(scope, project)]}
     return {"title": "改设置：" + d["label"],
-            "lines": [f"设置：{d['label']}（{d['key']}）", d["help"], "现在的值：" + _show(d["value"]), "改成：" + _show(value),
-                      _where(scope, project)]}
+            "lines": head + ["现在的值：" + _show(d["value"]), "改成：" + _show(value), _where(scope, project)]}
 
 
 def _conf_set(a, env):
@@ -235,7 +285,7 @@ def _task_card(a, env):
 def _task_act(a, env):
     t = _task(a["id"])
     act, text = a["act"], a.get("text") or ""
-    api = _entry("auto_api")
+    api = _auto()
     if act == "approve":
         return _ret(api("apply", {"id": a["id"], "actions": {x: True for x in _approve_plan(t)["approve"]}}))
     if act == "rework":
@@ -267,7 +317,7 @@ def _reopen_card(a, env):
 
 def _reopen_act(a, env):
     _reopen(a["id"])
-    return _ret(_entry("auto_api")("start_reopen" if a["act"] == "start" else "dismiss_reopen", {"eid": a["id"]}))
+    return _ret(_auto()("start_reopen" if a["act"] == "start" else "dismiss_reopen", {"eid": a["id"]}))
 
 
 def _mine(kind):
@@ -305,7 +355,7 @@ def _dispatch_req_card(a, env):
 def _dispatch_req(a, env):
     items, _, _, _ = _req_group(a["id"])
     force = bool((env.get("extra") or {}).get("force"))
-    got = _ret(_entry("auto_api")("start_req", {"ids": [i["message_id"] for i in items], "force": force}), "已派出")
+    got = _ret(_auto()("start_req", {"ids": [i["message_id"] for i in items], "force": force}), "已派出")
     if not got["ok"] and got["res"].get("warn"):        # 讨论可能还没结束：入口要再确认一次
         got["again"] = {"extra": {"force": True}, "button": "仍然派活"}
     return got
@@ -329,7 +379,7 @@ def _dispatch_jira_card(a, env):
 
 def _dispatch_jira(a, env):
     _jira(a["key"])
-    return _ret(_entry("auto_api")("start_jira", {"key": a["key"]}), "已派出")
+    return _ret(_auto()("start_jira", {"key": a["key"]}), "已派出")
 
 
 def _build(key):
@@ -357,7 +407,7 @@ def _dispatch_build_card(a, env):
 
 def _dispatch_build(a, env):
     j, _ = _build(a["key"])
-    return _ret(_entry("auto_api")("start_build", {"key": a["key"], "number": str(j.get("number") or "")}), "已派出")
+    return _ret(_auto()("start_build", {"key": a["key"], "number": str(j.get("number") or "")}), "已派出")
 
 
 def _dispatch_manual_card(a, env):
@@ -367,7 +417,7 @@ def _dispatch_manual_card(a, env):
 
 
 def _dispatch_manual(a, env):
-    return _ret(_entry("auto_api")("start_manual", {"project": a["project"], "title": a["title"], "prompt": a["prompt"]}), "已派出")
+    return _ret(_auto()("start_manual", {"project": a["project"], "title": a["title"], "prompt": a["prompt"]}), "已派出")
 
 
 # ---------- 对外的 ----------
@@ -384,38 +434,94 @@ def _op(a, env):
     decl = opcatalog.get(a["name"])
     if not decl or not opcatalog.fits(decl, project):
         raise Refuse("这个项目里没有叫这个名字的标准操作")
-    _, params, missing = opcatalog.resolve(decl, project, None)
-    if missing:
-        labels = [str(p.get("label") or p["name"]) for p in decl["params"] if p["name"] in missing]
-        raise Refuse("这个操作还要填参数（" + "、".join(labels) + "），请到指令页执行")
-    return decl, project, params
+    given = a.get("given") if isinstance(a.get("given"), dict) else {}
+    _, params, missing = opcatalog.resolve(decl, project, given)
+    for p in decl["params"]:                 # 要从档案里选、而档案里一个都没有登记：卡片上也没得选
+        if p["name"] in missing and opcatalog.choices(p, project) == []:
+            raise Refuse(f"这个操作要选「{p.get('label') or p['name']}」，但这个项目的档案里还没有登记。先登记了再执行")
+    return decl, project, params, missing
+
+
+BUILD_STEP = "jenkins_build"                 # 能带构建参数的那一种步骤
+
+
+def _build_form(decl, project, params):
+    """这个操作里触发构建的那一步用的是档案里的哪个任务，它有哪些可以改的参数。参数都选好了才知道。"""
+    import pages
+    for s in opcatalog.render(decl, params):
+        if s["run"] == BUILD_STEP:
+            jobs = conf.get(connect_key(), project=project) or {}
+            entry = jobs.get(str((s.get("with") or {}).get("job") or ""))
+            return pages._form(entry) if isinstance(entry, dict) else []
+    return []
+
+
+def connect_key():
+    import connect_jenkins
+    return connect_jenkins.ARCHIVE_KEY
+
+
+def _build_values(a, form):
+    """模型或使用者给的构建参数：只认表单里有的，逐个按档案里的定义查。返回 (和默认值不一样的那些, 不合规的原因)。"""
+    import runner
+    build = a.get("build") if isinstance(a.get("build"), dict) else {}
+    by_name = {f["name"]: f for f in form}
+    unknown = sorted(str(k) for k in build if k not in by_name)
+    if unknown:
+        return None, "这个任务没有这些可以改的构建参数：" + "、".join(unknown)[:120]
+    chosen = {}
+    for name, value in build.items():
+        f = by_name[name]
+        if value == f["default"]:
+            continue
+        why = runner.param_problem({"type": f["type"], "choices": f["choices"]}, value) if f["defined"] else \
+            ("" if isinstance(value, (bool, int, float)) or (isinstance(value, str) and len(value) <= runner.PARAM_TEXT_MAX) else "要填是否、数字或文字")
+        if why:
+            return None, f"构建参数「{name}」{why}"
+        chosen[name] = value
+    return chosen, ""
 
 
 def _op_card(a, env):
-    decl, project, params = _op(a, env)
+    decl, project, params, missing = _op(a, env)
     d = next((x for x in opcatalog.describe(project) if x["name"] == decl["name"]), {})
     lines = ["操作：" + decl["name"], _t(d.get("summary"), 200), "项目：" + (project or "不限"),
-             "步骤：" + " → ".join(str(s) for s in d.get("steps") or [])]
-    if params:
-        lines.append("参数：" + "；".join(f"{k} = {_show(v, 80)}" for k, v in sorted(params.items())))
-    lines.append("确认方式：" + str(d.get("level_name") or ""))
-    return {"title": "执行标准操作：" + decl["name"], "lines": lines, "button": "开始执行"}
+             "步骤：" + " → ".join(str(s) for s in d.get("steps") or []), "确认方式：" + str(d.get("level_name") or "")]
+    fields = []
+    for p in decl["params"]:                 # 操作自己的参数：有来源的是下拉，没有的是文字
+        opts = opcatalog.choices(p, project)
+        fields.append({"name": p["name"], "label": str(p.get("label") or p["name"]), "type": "choice" if opts is not None else "text",
+                       "choices": opts or [], "value": params.get(p["name"], ""), "into": "given"})
+    if missing:
+        lines.append("下面的参数还没有选全，选好了再点")
+    else:
+        form = _build_form(decl, project, params)
+        chosen, why = _build_values(a, form)
+        if why:
+            raise Refuse(why)
+        fields += [{"name": f["name"], "label": f["name"], "type": f["type"], "choices": f["choices"],
+                    "value": chosen.get(f["name"], f["default"]), "into": "build"} for f in form]
+        if form:
+            lines.append("下面的构建参数可以改，没改的用档案里的默认值")
+    return {"title": "执行标准操作：" + decl["name"], "lines": lines, "button": "开始执行", "fields": fields}
 
 
 def _op_run(a, env):
-    import command
     import runner
-    decl, project, _ = _op(a, env)
+    decl, project, params, missing = _op(a, env)
+    if missing:
+        labels = [str(p.get("label") or p["name"]) for p in decl["params"] if p["name"] in missing]
+        return {"ok": False, "msg": "还差参数：" + "、".join(labels)}
+    chosen, why = _build_values(a, _build_form(decl, project, params))
+    if why:
+        return {"ok": False, "msg": why}
     deps = runner.DEPS or None
-    got = command.handle(decl["name"], project, deps)
-    run = got.get("run") if isinstance(got, dict) else None
-    if not run or got.get("kind") != "op" or got.get("op") != decl["name"]:
-        return {"ok": False, "msg": str((got or {}).get("msg") or "没有建成运行记录")}
-    if run["status"] == "preview":
-        rec, msg = runner.confirm(run["id"], deps)
-        if msg or not rec:
-            return {"ok": False, "msg": msg or "没有开始"}
-        run = runner.view(rec)
+    rec = runner.create(project, [(decl, params)], "对话里：" + decl["name"],
+                        step_with={BUILD_STEP: {"params": chosen}} if chosen else None, src="text")
+    rec, msg = runner.confirm(rec["id"], deps)        # 卡片上点的就是「开始前确认」；每一步要不要再确认仍然由运行器定
+    if msg or not rec:
+        return {"ok": False, "msg": msg or "没有开始"}
+    run = runner.view(rec)
     bad = next((s for s in run["steps"] if s.get("status") == "failed"), None)
     tail = f"：{bad.get('label') or ''}，{bad.get('msg') or ''}" if bad else ""
     return {"ok": run["status"] != "failed", "msg": f"运行记录 {run['id']}，{RUN_STATES.get(run['status'], run['status'])}{tail}。详情在指令页"}
@@ -463,10 +569,11 @@ def _reply_draft(a, env):
 
 _ID = {"name": "id", "kind": "text", "label": "编号", "required": True, "max": 80}
 
-register("conf_set", "改设置", "改一项助手的设置。key 用「看设置」结果里的名字；value 是新值。scope 不填是个人层。"
+register("conf_set", "改设置", "改一项助手的设置。key 用「看设置」结果里的名字；value 是新值，清单和键值表要给改完以后的整个值。"
+         "scope 不填是个人层。"
          "名字以 chat. 开头的设置（对话自己的）在这里改不了：不要请求，直接告诉使用者到档案页改。", [
     {"name": "key", "kind": "text", "label": "设置的名字", "required": True, "max": 80},
-    {"name": "value", "kind": "value", "label": "新的值", "required": True},
+    {"name": "value", "kind": "any", "label": "新的值", "required": True},
     {"name": "scope", "kind": "choice", "label": "改在哪一层", "choices": sorted(SCOPE_NAMES)}, _PROJECT],
     _conf_set, writes=True, preview=_conf_set_card)
 register("conf_reset", "恢复设置", "去掉一项设置在某一层的值，回到下一层的值。", [
@@ -500,8 +607,11 @@ register("dispatch_manual", "手动派一个任务", "别的工具都对不上�
     dict(_PROJECT, required=True), {"name": "title", "kind": "text", "label": "标题", "required": True, "max": TITLE_LEN},
     {"name": "prompt", "kind": "text", "label": "任务说明", "required": True, "max": PROMPT_LEN}],
     _dispatch_manual, writes=True, preview=_dispatch_manual_card)
-register("op_run", "执行标准操作", "开始执行一个标准操作。name 用「看操作目录」结果里的名字。", [
-    {"name": "name", "kind": "text", "label": "操作的名字", "required": True, "max": 60}, _PROJECT],
+register("op_run", "执行标准操作", "开始执行一个标准操作。name 用「看操作目录」结果里的名字。使用者说了用哪个任务、哪个分支之类的，"
+         "填进 given 和 build；没说的留空，卡片上可以选。", [
+    {"name": "name", "kind": "text", "label": "操作的名字", "required": True, "max": 60}, _PROJECT,
+    {"name": "given", "kind": "any", "label": "操作自己的参数（键值表，键用「看操作目录」里的参数名）"},
+    {"name": "build", "kind": "any", "label": "构建参数（键值表，例如分支；使用者没说就不要填）"}],
     _op_run, writes=True, preview=_op_card)
 register("reply_send", "回复", "在群里回复一条需求。id 用需求的编号；text 是正文，可以留空让使用者在卡片上写或者让助手起草。", [
     _ID, {"name": "text", "kind": "text", "label": "回复正文", "max": REPLY_LEN}],

@@ -314,3 +314,110 @@ class TestApi(Base):
         self.assertEqual(len(self.ci.urls), n)
         conf.put("personal", "pages.enabled", True)
         self.assertIsNotNone(pages.get(a["id"]))                               # 关着的时候点删除没有删掉
+
+
+GOOD = """<style>.row{padding:4px} .failure{color:#e66}</style>
+<h3>{{title}}：共 {{count}} 个，失败 {{count state="failure"}} 个</h3>
+<div class="board">
+{{#each objects project="DemoProj"}}<div class="row {{state_code}}" title="{{path}}"><b>{{name}}</b> {{state}} {{when}}
+{{#if state="failure"}}<span>要看一下</span>{{/if}}</div>{{/each}}
+</div>"""
+
+
+class TestCustomBlock(Base):
+    """助手写的界面（第一档）：只有结构和样式，不带脚本；数据由后台按一种很小的模板写法填进去。"""
+
+    def setUp(self):
+        super().setUp()
+        conf.put("personal", "pages.custom_enabled", True)
+
+    def test_good_template_passes_and_renders_with_escaped_data(self):
+        self.assertEqual(pages.custom_problem(GOOD), "")
+        a = self.page(title="合成页面")
+        ok, msg = pages.set_custom(a["id"], GOOD, 300)
+        self.assertEqual((ok, msg), (True, ""))
+        decl = pages.get(a["id"])
+        states = connect.state("jenkins", decl["objects"])["states"]
+        decl["objects"][0]["name"] = "demo-<b>x</b>"                             # 假设来源那边的名字里带了尖括号
+        html = pages.render_custom(decl, states)
+        self.assertIn("合成页面：共 4 个，失败 1 个", html)
+        self.assertIn("demo-&lt;b&gt;x&lt;/b&gt;", html)                        # 数据里的尖括号被转义，不会变成标签
+        self.assertNotIn("demo-<b>x</b>", html)
+        self.assertNotIn("other-release", html)                                  # 只循环了演示项目的
+        self.assertNotIn("{{", html)
+
+    def test_if_inside_each(self):
+        a = self.page()
+        pages.set_custom(a["id"], '{{#each objects}}<p>{{name}}{{#if state="failure"}}：坏了{{/if}}</p>{{/each}}')
+        decl = pages.get(a["id"])
+        html = pages.render_custom(decl, connect.state("jenkins", decl["objects"])["states"])
+        self.assertIn("<p>other-release：坏了</p>", html)
+        self.assertIn("<p>demo-daily</p>", html)
+
+    def test_running_and_unknown_states(self):
+        a = self.page()
+        pages.set_custom(a["id"], "{{#each objects}}<p>{{name}}={{state}}/{{state_code}}</p>{{/each}}{{count state=\"running\"}}")
+        decl = pages.get(a["id"])
+        ids = [o["id"] for o in decl["objects"]]
+        html = pages.render_custom(decl, {ids[0]: {"building": True, "result": "success"}, ids[1]: {"error": "取不到"}})
+        self.assertIn("<p>demo-daily=进行中/running</p>", html)
+        self.assertIn("<p>other-release=还不知道/unknown</p>", html)
+        self.assertIn("<p>shared-tool=还不知道/unknown</p>", html)                 # 状态还没取
+        self.assertTrue(html.endswith("1"))
+
+    def test_document_is_wrapped_with_a_policy_and_no_script_can_be_in_it(self):
+        a = self.page()
+        pages.set_custom(a["id"], "<p>{{title}}</p>")
+        doc = pages.custom_document(pages.get(a["id"]), {})
+        self.assertTrue(doc.startswith("<!doctype html>"))
+        self.assertIn("default-src 'none'", doc)
+        self.assertNotIn("script-src", doc)
+        self.assertNotIn("<script", doc.lower())
+
+    def test_what_is_not_allowed(self):
+        for html, word in (
+                ("<script>alert(1)</script>", "不能用"), ("<p onclick=\"x()\">a</p>", "不能用"), ("<iframe></iframe>", "不能用"),
+                ("<form><input></form>", "不能用"), ("<a href=\"https://evil.example.test\">x</a>", "不能用"),
+                ("<img src=\"https://evil.example.test/x.png\">", "不能用"), ("<link rel=\"stylesheet\">", "不能用"),
+                ("<meta http-equiv=\"refresh\" content=\"0\">", "不能用"),
+                ("<p style=\"background:url(https://evil.example.test/x)\">a</p>", "不许引用"),
+                ("<style>@import 'x.css';</style>", "不许引用"), ("<style>p{background:url(//evil.example.test/a)}</style>", "不许引用"),
+                ("<p>{{secret}}</p>", "不认识的写法"), ("{{#each objects}}<p>没有收尾", "不认识的写法"),
+                ("{{#each tasks}}x{{/each}}", "不认识的写法"), ("", "要有内容"), ("长" * 20001, "太长")):
+            why = pages.custom_problem(html)
+            self.assertIn(word, why, html[:40])
+
+    def test_only_one_and_validated_through_problem(self):
+        a = self.page()
+        self.assertEqual(pages.set_custom(a["id"], "<p>第一版</p>")[0], True)
+        self.assertEqual(pages.set_custom(a["id"], "<p>第二版</p>")[0], True)
+        decl = pages.get(a["id"])
+        self.assertEqual([b["html"] for b in decl["blocks"] if b["type"] == "custom"], ["<p>第二版</p>"])
+        ok, msg = pages.set_custom(a["id"], "<script>x</script>")
+        self.assertFalse(ok)
+        decl["blocks"].append({"type": "custom", "html": "<script>x</script>"})
+        self.assertTrue(pages.problem(decl))
+        self.assertEqual(pages.set_custom(a["id"], "")[0], True)                 # 给空的就是拿掉这一块
+        self.assertFalse(pages.has_block(pages.get(a["id"]), "custom"))
+
+    def test_api_gives_the_document_only_when_switched_on(self):
+        a = self.page()
+        pages.set_custom(a["id"], "<p>{{count}} 个</p>")
+        g = extend.call("GET", "/api/x/pages/get", {"id": a["id"]})[1]
+        self.assertIn("<p>4 个</p>", g["custom"]["doc"])
+        s = extend.call("POST", "/api/x/pages/state", {}, {"id": a["id"]})[1]
+        self.assertIn("<p>4 个</p>", s["custom"]["doc"])
+        conf.put("personal", "pages.custom_enabled", False)
+        g = extend.call("GET", "/api/x/pages/get", {"id": a["id"]})[1]
+        self.assertEqual(g["custom"], {"off": True})
+        self.assertFalse(pages.set_custom(a["id"], "<p>x</p>")[0])
+
+    def test_drop_works_even_when_switched_off_and_api_cannot_write(self):
+        a = self.page()
+        pages.set_custom(a["id"], "<p>x</p>")
+        conf.put("personal", "pages.custom_enabled", False)
+        r = extend.call("POST", "/api/x/pages/custom_drop", {}, {"id": a["id"], "html": "<p>想借这个接口写进去</p>"})[1]
+        self.assertTrue(r["ok"], r)
+        self.assertIsNone(r["custom"])
+        self.assertFalse(pages.has_block(pages.get(a["id"]), "custom"))
+        self.assertFalse(extend.call("POST", "/api/x/pages/custom_drop", {}, {"id": "p20260101-000000-abcd"})[1]["ok"])

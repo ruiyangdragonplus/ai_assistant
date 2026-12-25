@@ -207,6 +207,16 @@ class TestWriteRegistry(Base):
         for v in ([1], {"a": 1}):
             self.assertFalse(chattools.propose("t_do", {"id": "a", "v": v})["ok"])
 
+    def test_any_param_also_takes_lists_and_maps_within_limits(self):
+        chattools.register("t_any", "合成", "", [{"name": "v", "kind": "any", "label": "值", "required": True}], lambda a, env: {},
+                           writes=True, preview=lambda a, env: {"title": "x"})
+        for v in (True, 3, "文字", ["a", 1], {"k": {"n": [1, 2]}}):
+            self.assertEqual(chattools.propose("t_any", {"v": v})["card"]["args"]["v"], v)
+        for v, word in ((["长" * 500] * 20, "太大"), ({"a": {"b": {"c": {"d": {"e": 1}}}}}, "太深")):
+            r = chattools.propose("t_any", {"v": v})
+            self.assertFalse(r["ok"])
+            self.assertIn(word, r["msg"])
+
     def test_execute_runs_once_with_the_same_arguments(self):
         c = chattools.propose("t_do", {"id": "a1", "text": "你好"})["card"]
         r = chattools.execute("t_do", c["args"], c["sig"], {"extra": {"force": True}})

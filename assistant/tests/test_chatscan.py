@@ -3,6 +3,7 @@ import json
 
 from _xenv import DataDirCase
 import chat
+import chatscan
 import chattools
 import conf
 import connect
@@ -277,3 +278,96 @@ class TestWholeConversation(Base):
         answers = [reply("", [{"tool": "page_save", "args": {"scan": sid, "title": "构建一览"}}]), reply("现在做不到")]
         rec, _ = chat.turn("", "做成页面", "", {"model": lambda p: (True, answers.pop(0), 0)})
         self.assertEqual((rec["turns"][0]["cards"], pages.list_all()), ([], []))
+
+
+class TestPreview(Base):
+    """保留页面前的预览：按卡片的参数现拼一份声明，不保存；状态要点了才取。"""
+
+    def setUp(self):
+        super().setUp()
+        sid = self.scan_id()
+        answers = [reply("", [{"tool": "page_save", "args": {"scan": sid, "title": "构建一览", "project": P, "note": "只看演示项目"}},
+                              {"tool": "archive_add", "args": {"scan": sid, "project": P}}])]
+        self.rec, _ = chat.turn("", "做成页面", "", {"model": lambda p: (True, answers.pop(0), 0)})
+        self.page_card, self.other_card = self.rec["turns"][0]["cards"]
+
+    def preview(self, card=None, **more):
+        return extend.call("POST", "/api/x/chat/preview", {}, dict({"id": self.rec["id"], "card": (card or self.page_card)["id"]}, **more))[1]
+
+    def test_preview_is_what_would_be_saved_and_saves_nothing(self):
+        n = len(self.ci.urls)
+        r = self.preview()
+        self.assertEqual((r["ok"], r["origin"], r["projects"], r["states"]), (True, BASE, [P, Q], None))
+        self.assertEqual((pages.list_all(), len(self.ci.urls)), ([], n))        # 不保存，也不向来源发请求
+        chat.card_act(self.rec["id"], self.page_card["id"], "do")
+        chat.card_work(self.rec["id"], self.page_card["id"], "do")
+        saved = pages.get(pages.list_all()[0]["id"])
+        strip = lambda d: {k: v for k, v in d.items() if k not in ("id", "created", "updated")}     # noqa: E731
+        self.assertEqual(strip(r["page"]), strip(saved))
+        self.assertEqual([o["name"] for o in r["page"]["objects"]], ["demo-daily", "demo-release"])
+
+    def test_states_only_when_asked(self):
+        n = len(self.ci.urls)
+        r = self.preview(state=True)
+        self.assertEqual(len(self.ci.urls), n + 1)
+        self.assertEqual(set(r["states"]), {o["id"] for o in r["page"]["objects"]})
+
+    def test_refusals(self):
+        self.assertIn("没有预览", self.preview(self.other_card)["msg"])
+        self.assertFalse(extend.call("POST", "/api/x/chat/preview", {}, {"id": self.rec["id"], "card": "c9"})[1]["ok"])
+        chat.card_act(self.rec["id"], self.page_card["id"], "skip")
+        self.assertIn("不是待确认", self.preview()["msg"])
+        conf.put("personal", "chat.enabled", False)
+        self.assertEqual(self.preview()["msg"], chat.OFF_MSG)
+
+
+class TestPageCustom(Base):
+    def setUp(self):
+        super().setUp()
+        conf.put("personal", "pages.custom_enabled", True)
+        self.do("page_save", scan=self.scan_id(), title="构建一览")
+        self.pid = pages.list_all()[0]["id"]
+
+    def test_card_says_it_is_assistant_written_and_isolated(self):
+        html = "<h3>{{title}}</h3>{{#each objects}}<p>{{name}}：{{state}}</p>{{/each}}"
+        c = self.card("page_custom", page=self.pid, html=html)
+        text = "\n".join(c["lines"])
+        self.assertEqual((c["title"], c["button"]), ("写界面：构建一览", "放进页面"))
+        for words in ("助手写的界面", "不带脚本", "联不了网", "没有能点的东西", "<h3>{{title}}</h3>"):
+            self.assertIn(words, text)
+        self.assertFalse(pages.has_block(pages.get(self.pid), "custom"))         # 出卡片不保存
+        r = self.do("page_custom", page=self.pid, html=html, height=400)
+        self.assertTrue(r["ok"], r)
+        block = next(b for b in pages.get(self.pid)["blocks"] if b["type"] == "custom")
+        self.assertEqual((block["html"], block["height"]), (html, 400))
+
+    def test_refusals(self):
+        self.no_card("page_custom", "不能用", page=self.pid, html="<script>x</script>")
+        self.no_card("page_custom", "没有这个页面", page="p20260101-000000-abcd", html="<p>x</p>")
+        self.no_card("page_custom", "超出范围", page=self.pid, html="<p>x</p>", height=5000)
+        conf.put("personal", "pages.custom_enabled", False)
+        self.no_card("page_custom", "没有开启", page=self.pid, html="<p>x</p>")
+
+    def test_different_content_means_a_different_card(self):
+        a = self.card("page_custom", page=self.pid, html="<p>甲</p>" + "x" * 3000)
+        b = self.card("page_custom", page=self.pid, html="<p>甲</p>" + "x" * 2999 + "y")
+        self.assertNotEqual(a["sig"], b["sig"])                                  # 卡片上只显示开头，但摘要认全文
+
+    def test_preview_shows_the_page_with_the_new_block_and_saves_nothing(self):
+        n = len(self.ci.urls)
+        got = chatscan.custom_preview({"page": self.pid, "html": "<p>{{count}} 个</p>"}, {})
+        self.assertEqual(got["page"]["blocks"][-1]["type"], "custom")
+        self.assertIn("<p>4 个</p>", got["custom"]["doc"])
+        self.assertIsNone(got["states"])
+        self.assertEqual(len(self.ci.urls), n)                                   # 没要状态就不向来源发请求
+        self.assertFalse(pages.has_block(pages.get(self.pid), "custom"))
+        with self.assertRaises(chattools.Refuse):
+            chatscan.custom_preview({"page": self.pid, "html": "<script>x</script>"}, {})
+
+    def test_preview_through_the_chat_api(self):
+        answers = [reply("", [{"tool": "page_custom", "args": {"page": self.pid, "html": "<p>{{title}}</p>"}}])]
+        rec, _ = chat.turn("", "给页面写个看板", "", {"model": lambda p: (True, answers.pop(0), 0)})
+        card = rec["turns"][0]["cards"][0]
+        r = extend.call("POST", "/api/x/chat/preview", {}, {"id": rec["id"], "card": card["id"]})[1]
+        self.assertTrue(r["ok"], r)
+        self.assertIn("<p>构建一览</p>", r["custom"]["doc"])

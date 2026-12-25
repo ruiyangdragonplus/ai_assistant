@@ -2475,8 +2475,23 @@ def auto_reply_send(ids, text):
     return ok, res.get("msg") or res.get("status") or ""
 
 
+VIA_MARKED = ("feedback", "redo", "reject", "cancel", "takeover", "takeover_done")     # 这几个动作的函数不收「从哪来」
+
+
+def _with_via(result, body):
+    """面板里的对话派出来的任务：在任务上记一笔，流水里来源记成打字。别的原样返回。"""
+    if body.get("via") == "chat" and result[0] and isinstance(result[1], dict):
+        t = autorun.S["tasks"].get(result[1].get("id") or "")
+        if t is not None:
+            t.setdefault("meta", {})["via"] = "chat"
+    return result
+
+
 def auto_api(action, body):
     tid = body.get("id") or ""
+    via = "chat" if body.get("via") == "chat" else "panel"      # 从哪来的：面板上点的，还是面板里的对话
+    if via == "chat" and tid and action in VIA_MARKED:
+        autorun.ledger(tid, "via", True, via)                   # 给流水的桥接留个记号：紧接着的这一次不是在面板上点的
     if action == "selftest_start":    # 联调：在临时仓库建一条「自动派的活」，走开工确认流程
         repo = body.get("repo") or ""
         ok, msg, ntid = autorun.create_task("manual", "selftest-" + str(int(time.time())), "【测试】开工确认联调：README 加一行", "autotest",
@@ -2484,7 +2499,7 @@ def auto_api(action, body):
         return ok, {"ok": ok, "msg": msg, "id": ntid}
     if action in ("start_go", "start_no", "start_done"):
         note = str(body.get("text") or "").strip() if action != "start_done" else ""
-        ok, msg = autorun.start_handled(tid) if action == "start_done" else autorun.confirm_start(tid, action == "start_go", note)
+        ok, msg = autorun.start_handled(tid) if action == "start_done" else autorun.confirm_start(tid, action == "start_go", note, via=via)
         if ok:
             t = autorun.S["tasks"].get(tid) or {}
             c = t.get("start_card") or {}
@@ -2590,7 +2605,7 @@ def auto_api(action, body):
             text += "\n\n补充截图（用 Read 工具查看）：\n" + "\n".join(f"- {p}" for p in paths)
         ok, msg = autorun.feedback(tid, text) if action == "feedback" else autorun.redo(tid, text)
     elif action == "apply":
-        ok, msg = autorun.apply(tid, body.get("actions") or {}, body.get("reply_text"), body.get("jira_text"), via="panel")
+        ok, msg = autorun.apply(tid, body.get("actions") or {}, body.get("reply_text"), body.get("jira_text"), via=via)
     elif action == "reject":
         ok, msg = autorun.reject(tid, str(body.get("reason") or ""))
     elif action == "cancel":
@@ -2658,15 +2673,16 @@ def prepare_task_media(t):
 extend.bind(snapshot=lambda: snapshot(), my_projects=lambda: my_projects(), all_projects=lambda: all_projects(),
             me_name=lambda: me_name(), me_jira=lambda: me_jira(), repos_of=lambda p: repos_of(p),
             jira_token=lambda: jira_token(), jira_base=lambda: CFG.get("jira_base") or "",
-            notify=lambda *a, **k: agent.notify(*a, **k), auto_api=lambda action, body: auto_api(action, body),
+            notify=lambda *a, **k: agent.notify(*a, **k), auto_api=lambda action, body: _with_via(auto_api(action, body), body),
             auto_payload=lambda: autorun.payload(), promises_payload=lambda direction="out": promises.payload(direction),
             reopen_payload=lambda: reopen.payload(), desk_payload=lambda: deskwork.payload(),
             mine=lambda: ownership(snapshot()),
             mark_handled=lambda ids: mark_req_handled(ids), promise_api=lambda op, body: promise_api(op, body),
             reply_api=lambda action, body: reply_api(action, body),
             # 只问一句、不带任何工具的模型调用：返回 (成不成, 文本, 花费)
-            ask_model=lambda prompt, timeout=120: (lambda r: (r[0], r[1], r[3]))(
-                agent.call_claude(prompt, HERE, tools=False, timeout=timeout)))
+            ask_model=lambda prompt, timeout=120, cwd=None, model=None: (lambda r: (r[0], r[1], r[3]))(
+                agent.call_claude(prompt, cwd or HERE, tools=False, timeout=timeout, model=model)),
+            model_hints=lambda: list(agent.MODEL_HINTS))
 
 
 def main():

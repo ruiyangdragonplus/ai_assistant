@@ -26,7 +26,8 @@ BYS = ("approve", "edit", "rework", "abandon", "takeover", "confirm_start", "dec
 SOURCES = ("voice", "text", "button", "card", "auto", "timer", "observe")
 WHO = ("manual", "assisted", "assistant")          # 顺序即优先级：后面的盖过前面的
 ENDS = ("done", "abandoned", "cancelled")
-KINDS = ("ticket", "build", "msg", "op", "task", "work")
+KINDS = ("ticket", "build", "msg", "op", "task", "work", "chat")
+CHAT_PREFIX = "chat:"                              # 对话这一种事项没有「做完」：不进完成、介入这些数，每周汇总里另算
 REF_KINDS = ("ticket", "build", "job", "commit", "session", "task", "msg")
 
 QUALITY_ISSUES = ("wrong",)                        # 只有「真正做错」算质量问题
@@ -42,7 +43,7 @@ NAMES = {
     "sources": {"voice": "口述", "text": "打字", "button": "按钮", "card": "卡片", "auto": "自动",
                 "timer": "定时", "observe": "旁观"},
     "who": {"assistant": "助手完成", "assisted": "从助手入口进、本人在对话里做", "manual": "手动"},
-    "kinds": {"ticket": "工单", "build": "构建", "msg": "消息", "op": "标准操作", "task": "任务", "work": "零散手工活"},
+    "kinds": {"ticket": "工单", "build": "构建", "msg": "消息", "op": "标准操作", "task": "任务", "work": "零散手工活", "chat": "对话"},
     "rungs": {"1": "即兴", "2": "标准操作", "3": "一键", "4": "自动"},
     "ends": {"done": "完成", "abandoned": "放弃", "cancelled": "停止"},
 }

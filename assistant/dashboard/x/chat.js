@@ -14,7 +14,7 @@
   var POLL_MS = 1500;
   var S = { root: null, top: null, log: null, foot: null, box: null, go: null, meter: null,
     enabled: null, projects: [], sel: null, chats: [], chat: null, limits: {}, modelReady: true, writing: false,
-    note: "", sig: "", seq: 0, timer: 0, opened: {}, edits: {}, paged: {} };
+    models: [], model: "", note: "", sig: "", seq: 0, timer: 0, opened: {}, edits: {}, paged: {} };
 
   var CARD_STATE = { running: "正在执行…", done: "✓ 已经执行", failed: "✗ 没有成功", declined: "没有做", stale: "没有执行，情况变了" };
 
@@ -42,6 +42,8 @@
       S.limits = r.limits || {};
       S.modelReady = r.model_ready !== false;
       S.writing = r.writing === true;
+      S.models = r.models || [];
+      if (!S.chat && !S.modelTouched) S.model = r.model_default || "";      // 新对话：下拉的初值是设置里的默认
       if (S.sel === null) {                       // 第一次进来：跟着顶栏选的项目
         var top = typeof X.project === "function" ? X.project() : "";
         S.sel = S.projects.indexOf(top) >= 0 ? top : "";
@@ -68,10 +70,16 @@
   function press(card, act) {
     if (busy()) return;
     var input = null;
+    var key = S.chat.id + "/" + card.id;
+    var has = function (k) { return Object.prototype.hasOwnProperty.call(S.edits, k); };
     if (card.edit) {
-      var key = S.chat.id + "/" + card.id;
       input = {};
-      input[card.edit.name] = Object.prototype.hasOwnProperty.call(S.edits, key) ? S.edits[key] : (card.edit.value || "");
+      input[card.edit.name] = has(key) ? S.edits[key] : (card.edit.value || "");
+    }
+    if (card.fields && card.fields.length) {            // 一组可以改的项：框里现在是什么就交什么
+      input = input || {};
+      input.fields = {};
+      card.fields.forEach(function (f) { input.fields[f.name] = has(key + "#" + f.name) ? S.edits[key + "#" + f.name] : f.value; });
     }
     var id = S.chat.id;
     X.api("/api/x/chat/card", { id: id, card: card.id, act: act, input: input }).then(function (r) {
@@ -79,7 +87,10 @@
       if (r && r.enabled === false) { S.enabled = false; return draw(); }
       if (r && r.chat) { S.chat = r.chat; S.writing = r.chat.writing === true; }
       S.note = (!r || !r.ok) ? ((r && r.msg) || "没有成功") : "";
-      if (r && r.ok && card.edit) delete S.edits[id + "/" + card.id];        // 后台收下了：以后以后台存的为准
+      if (r && r.ok) {                                   // 后台收下了：以后以后台存的为准
+        delete S.edits[key];
+        (card.fields || []).forEach(function (f) { delete S.edits[key + "#" + f.name]; });
+      }
       S.sig = "";
       draw();
       poll();
@@ -98,7 +109,7 @@
     var text = S.box ? S.box.value.trim() : "";
     if (!text || busy()) return;
     S.go.disabled = true;
-    X.api("/api/x/chat/send", { id: S.chat ? S.chat.id : "", text: text, project: S.sel || "" }).then(function (r) {
+    X.api("/api/x/chat/send", { id: S.chat ? S.chat.id : "", text: text, project: S.sel || "", model: S.model || "" }).then(function (r) {
       S.note = "";
       if (r && r.enabled === false) { S.enabled = false; return draw(); }
       if (r && r.chat) S.chat = r.chat;
@@ -111,10 +122,11 @@
 
   function open(id) {
     S.note = "";
-    if (!id) { S.chat = null; draw(); if (S.box) S.box.focus(); return; }
+    if (!id) { S.chat = null; S.modelTouched = false; draw(); load(); if (S.box) S.box.focus(); return; }
     X.api("/api/x/chat/get?id=" + encodeURIComponent(id)).then(function (r) {
       if (r && r.ok && r.chat) {
         S.chat = r.chat;
+        S.model = r.chat.model || "";
         if (S.projects.indexOf(r.chat.project) >= 0 || !r.chat.project) S.sel = r.chat.project || "";
       } else {
         S.note = (r && r.msg) || "打不开这次对话";
@@ -131,6 +143,13 @@
       [el("option", { value: "", text: "不限项目" })].concat(S.projects.map(function (p) { return el("option", { value: p, text: p }); })));
     sel.value = S.sel || "";
     S.top.appendChild(sel);
+    if (S.models.length) {
+      var ms = el("select", { cls: "select", title: "这一次对话用哪个模型。查情况用便宜的就够；要它想清楚再动手时可以换强的",
+        onchange: function () { S.model = ms.value; S.modelTouched = true; } },
+        [el("option", { value: "", text: "模型：默认" })].concat(S.models.map(function (m) { return el("option", { value: m, text: "模型：" + m }); })));
+      ms.value = S.models.indexOf(S.model) >= 0 ? S.model : "";
+      S.top.appendChild(ms);
+    }
     S.top.appendChild(el("button", { cls: "btn sm", type: "button", text: "新对话", onclick: function () { open(""); } }));
     var others = S.chats.filter(function (c) { return !S.chat || c.id !== S.chat.id; });
     if (others.length) {
@@ -181,6 +200,32 @@
         kids.push(el("div", { cls: "x-ch-cline", text: c.edit.label + "：\n" + now }));
       }
     }
+    (c.fields || []).forEach(function (f) {
+      var fk = key + "#" + f.name;
+      var cur = Object.prototype.hasOwnProperty.call(S.edits, fk) ? S.edits[fk] : f.value;
+      if (!pending) {
+        kids.push(el("div", { cls: "x-ch-cline", text: f.label + "：" + (cur === true ? "是" : cur === false ? "否" : (cur === "" ? "（没有填）" : String(cur))) }));
+        return;
+      }
+      var ctl;
+      if (f.type === "bool") {
+        ctl = el("input", { type: "checkbox" });
+        ctl.checked = cur === true;
+        ctl.addEventListener("change", function () { S.edits[fk] = ctl.checked; });
+      } else if (f.type === "choice") {
+        var opts = (f.choices || []).map(function (x) { return el("option", { value: x, text: x }); });
+        if ((f.choices || []).indexOf(String(cur)) < 0) opts.unshift(el("option", { value: "", text: "请选一个" }));
+        ctl = el("select", { cls: "select x-ch-fctl" }, opts);
+        ctl.value = (f.choices || []).indexOf(String(cur)) >= 0 ? String(cur) : "";
+        ctl.addEventListener("change", function () { S.edits[fk] = ctl.value; });
+      } else {
+        ctl = el("input", { cls: "input x-ch-fctl", type: "text", maxlength: "500", spellcheck: "false" });
+        ctl.value = cur === null || cur === undefined ? "" : String(cur);
+        ctl.addEventListener("input", function () { S.edits[fk] = ctl.value; });
+      }
+      ctl.disabled = busy();
+      kids.push(el("label", { cls: "x-ch-frow" }, [el("span", { cls: "x-ch-flbl", text: f.label }), ctl]));
+    });
     if (pending) {
       var off = busy() || !S.writing;
       var btns = [
@@ -217,9 +262,30 @@
     if (waiting) ans.push(el("div", { cls: "x-ch-dim", text: (t.calls || []).length ? "查到了一些，正在接着想…" : "正在想…" }));
     if (t.kind === "op" && !(t.cards || []).length) ans.push(el("button", { cls: "btn sm", type: "button", text: "去指令页", onclick: function () { X.show("command"); } }));
     if (t.cannot) ans.push(el("div", { cls: "x-ch-dim", text: "这件事现在在对话里做不到，已经记了一笔。" }));
-    if (t.cost) ans.push(el("div", { cls: "x-ch-dim", text: "这一句花费 " + money(t.cost) }));
+    var tail = [];
+    if (t.cost) tail.push(el("span", { text: "这一句花费 " + money(t.cost) + (t.model ? " · " + t.model : "") }));
+    if (!busy() && t.n > 1 && t.n !== (S.chat.since || 1)) {
+      tail.push(el("button", { cls: "x-link", type: "button", text: "从这里重新开始", title: "助手以后只看这一句往下的对话。上面的记录还在，只是不再交给它",
+        onclick: function () { since(t.n); } }));
+    }
+    if (tail.length) ans.push(el("div", { cls: "x-ch-dim x-ch-tail" }, tail));
     kids.push(el("div", { cls: "x-ch-ans" }, ans));
     return el("div", { cls: "x-ch-turn" }, kids);
+  }
+
+  // 话题的分界：助手只看得到这条线以下的对话
+  function since(n) {
+    var id = S.chat.id;
+    X.api("/api/x/chat/since", { id: id, n: n }).then(function (r) {
+      if (!S.chat || S.chat.id !== id) return;
+      if (r && r.chat) S.chat = r.chat;
+      S.note = (!r || !r.ok) ? ((r && r.msg) || "没有成功") : "";
+      draw();
+    });
+  }
+
+  function sinceLine(text) {
+    return el("div", { cls: "x-ch-since" }, [el("span", { text: text })]);
   }
 
   function drawLog() {
@@ -233,7 +299,16 @@
         ? "也可以让它动手：派活、处理任务、改设置等。要动手的事会先出一张卡片，写明要做什么，你点了才执行；打字说好不算。"
         : "现在只能问，不能让它动手：派活、处理任务、改设置还要到各自的页面去做。" }));
     }
-    turns.forEach(function (t, i) { S.log.appendChild(drawTurn(t, i === turns.length - 1)); });
+    var cut = (S.chat && S.chat.since) || 1;
+    turns.forEach(function (t, i) {
+      if (t.n === cut && cut > 1) S.log.appendChild(sinceLine("助手只看得到这条线以下的对话"));
+      S.log.appendChild(drawTurn(t, i === turns.length - 1));
+    });
+    if (turns.length && cut > turns.length) S.log.appendChild(sinceLine("下一句起重新开始，助手看不到上面的对话"));
+    else if (turns.length > 1 && !busy()) {
+      S.log.appendChild(el("button", { cls: "x-link x-ch-fresh", type: "button", text: "下一句重新开始", title: "不想让前面的对话影响下一句时点这里。记录还在",
+        onclick: function () { since(turns.length + 1); } }));
+    }
     if (atEnd || busy()) S.log.scrollTop = S.log.scrollHeight;
   }
 
@@ -250,6 +325,38 @@
     if (fresh) X.pages.reload();
   }
 
+  // 预览：最后一张还待确认的「保留页面」卡片保留下来会是什么样。只读，不保存
+  function syncPreview() {
+    var card = null;
+    ((S.chat && S.chat.turns) || []).forEach(function (t) {
+      (t.cards || []).forEach(function (c) { if ((c.tool === "page_save" || c.tool === "page_custom") && c.state === "pending") card = c; });
+    });
+    if (!card || !X.pages || typeof X.pages.preview !== "function") {
+      S.side.hidden = true;
+      S.side.textContent = "";
+      S.pv = null;
+      return;
+    }
+    var key = S.chat.id + "/" + card.id + "/" + card.sig;
+    if (S.pv && S.pv.key === key) return;
+    S.pv = { key: key };
+    loadPreview(card, false);
+  }
+
+  function loadPreview(card, withState) {
+    var key = S.pv.key;
+    X.api("/api/x/chat/preview", { id: S.chat.id, card: card.id, state: !!withState }).then(function (r) {
+      if (!S.pv || S.pv.key !== key) return;
+      S.side.hidden = false;
+      if (!r || !r.ok) {
+        S.side.textContent = "";
+        S.side.appendChild(el("div", { cls: "x-ch-dim", text: "预览出不来：" + ((r && r.msg) || "原因不明") }));
+        return;
+      }
+      X.pages.preview(S.side, r, function () { loadPreview(card, true); });
+    });
+  }
+
   function drawFoot() {
     var c = S.chat;
     var lim = S.limits || {};
@@ -264,7 +371,7 @@
 
   function draw() {
     if (!S.root) return;
-    var sig = JSON.stringify([S.enabled, S.projects, S.sel, S.chats, S.chat, S.note, S.limits, S.modelReady, S.writing]);
+    var sig = JSON.stringify([S.enabled, S.projects, S.sel, S.chats, S.chat, S.note, S.limits, S.modelReady, S.writing, S.models, S.model]);
     if (sig === S.sig) return;
     S.sig = sig;
     var off = S.enabled === false;
@@ -273,12 +380,14 @@
       S.log.textContent = "";
       S.log.appendChild(el("div", { cls: "x-ch-dim x-ch-note", text: "对话没有开启。开启以后，可以在这里打字问情况：助手用只读的方式看面板上的数据，再回答你。会调用模型，会花钱。" }));
       S.log.appendChild(el("button", { cls: "btn sm", type: "button", text: "去档案页打开", onclick: function () { X.show("archive"); } }));
+      S.side.hidden = true;
       return;
     }
     drawTop();
     drawLog();
     drawFoot();
     syncPages();
+    syncPreview();
   }
 
   function render(box) {
@@ -293,7 +402,8 @@
       S.go = el("button", { cls: "btn", type: "button", text: "发送", onclick: send });
       S.meter = el("div", { cls: "x-ch-dim x-ch-meter" });
       S.foot = el("div", { cls: "x-ch-foot" }, [el("div", { cls: "x-ch-row" }, [S.box, S.go]), S.meter]);
-      S.root = el("div", { cls: "x-ch" }, [S.top, S.log, S.foot]);
+      S.side = el("div", { cls: "x-ch-side", hidden: true });          // 右边：有待确认的「保留页面」卡片时显示预览
+      S.root = el("div", { cls: "x-ch-wrap" }, [el("div", { cls: "x-ch" }, [S.top, S.log, S.foot]), S.side]);
       box.appendChild(S.root);
       S.sig = "";
       load().then(function () { if (S.chat) return refresh(); }).then(poll);
@@ -301,7 +411,7 @@
     }
     // 面板每次刷新数据都会走到这里：对话不跟着面板数据变，只在闲着的时候顺手更新一下清单
     var a = document.activeElement;
-    if (!busy() && !(a && S.root.contains(a) && a.tagName === "TEXTAREA")) load();
+    if (!busy() && !(a && S.root.contains(a) && (a.tagName === "TEXTAREA" || a.tagName === "INPUT" || a.tagName === "SELECT"))) load();
   }
 
   X.chat = { open: open };

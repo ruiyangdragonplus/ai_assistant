@@ -169,6 +169,7 @@ EMPTY = {
                   "unclassified": 0},
     "top_effort": [], "top_manual": [],
     "items": {"closed": 0, "open": 0},
+    "chat": {"chats": 0, "turns": 0, "cost": 0.0},
 }
 
 
@@ -849,3 +850,34 @@ class TestTick(DataDirCase):
         store.save_json(store.path("stats", "state.json"), ["不是字典"])
         self.assertEqual(self.tick_at(NEXT + 10 * H + 1800)["card"], "sent")
         self.assertEqual(self.state()["card_sent"], "2026-W12")
+
+
+class TestChatItems(DataDirCase):
+    """对话在流水里是一种事项，但不进「做完几件、还开着几件、花费」这些数，只另算轮数和花费。"""
+
+    BASE = [ev("open", "task:T1", H, who="assistant", src="button", rung=1, project=P),
+            ev("act", "task:T1", 2 * H, who="assistant", cost=0.5),
+            ev("close", "task:T1", 3 * H, end="done", outcome="done"),
+            ev("open", "task:T2", 4 * H, who="assistant", src="button", rung=1, project=P)]
+    CHAT = [ev("open", "chat:20260309-100000-abcd", 5 * H, who="assistant", src="text", rung=1, title="现在有什么任务"),
+            ev("act", "chat:20260309-100000-abcd", 5 * H + 10, who="assistant", src="text", cost=0.03),
+            ev("act", "chat:20260309-100000-abcd", 5 * H + 90, who="assistant", src="text", cost=0.02),
+            ev("open", "chat:20260309-110000-abcd", 6 * H, who="assistant", src="text", rung=1),
+            ev("act", "chat:20260309-110000-abcd", 6 * H + 5, who="assistant", src="text", cost=0.01),
+            ev("act", "chat:20260302-110000-abcd", -D, who="assistant", src="text", cost=9.0)]      # 上一周的：不算进本周
+
+    def test_chat_does_not_move_the_existing_numbers(self):
+        plain = opstats.compute(WK, NEXT, copy.deepcopy(self.BASE))
+        mixed = opstats.compute(WK, NEXT, copy.deepcopy(self.BASE + self.CHAT))
+        for key in ("caught", "attention", "incidents", "rungs", "duration", "cost", "outcomes", "cancelled", "items",
+                    "top_effort", "top_manual"):
+            self.assertEqual(plain[key], mixed[key], key)
+        self.assertEqual(plain["items"], {"closed": 1, "open": 1})
+
+    def test_chat_has_its_own_numbers(self):
+        self.assertEqual(opstats.compute(WK, NEXT, copy.deepcopy(self.BASE))["chat"], {"chats": 0, "turns": 0, "cost": 0.0})
+        self.assertEqual(opstats.compute(WK, NEXT, copy.deepcopy(self.BASE + self.CHAT))["chat"], {"chats": 2, "turns": 3, "cost": 0.06})
+
+    def test_kind_is_known(self):
+        self.assertEqual(oplog.NAMES["kinds"]["chat"], "对话")
+        self.assertEqual(oplog.item_key("chat", "20260309-100000-abcd"), "chat:20260309-100000-abcd")

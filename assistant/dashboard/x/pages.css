@@ -44,3 +44,9 @@
 .x-pg-frow { display: flex; align-items: center; gap: 10px; font-size: 12.5px; }
 .x-pg-flbl { flex: 0 0 150px; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: "IBM Plex Mono", "SF Mono", monospace; font-size: 12px; }
 .x-pg-fctl { width: auto; min-width: 220px; max-width: 420px; height: 28px; padding: 0 8px; font-size: 12px; }
+
+/* 助手写的界面：四周标明，和面板自己的内容分开 */
+.x-pg-custom { border: 1px dashed var(--border-strong); border-radius: 9px; overflow: hidden; }
+.x-pg-custom-tag { padding: 3px 10px; font-size: 11px; color: var(--ink-3); background: var(--bg-2, rgba(127,127,127,.08)); }
+.x-pg-frame { display: block; width: 100%; border: 0; background: transparent; }
+.x-pg-custom-tag { display: flex; justify-content: space-between; gap: 10px; }

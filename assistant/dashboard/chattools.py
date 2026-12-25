@@ -17,11 +17,14 @@ import extend
 import opcatalog
 import oplog
 
-PARAM_KINDS = ("text", "int", "choice", "project", "value")
+PARAM_KINDS = ("text", "int", "choice", "project", "value", "any")
+ANY_MAX, ANY_DEPTH = 4000, 4       # any 类参数是清单或键值表时：转成文字最多多少字、最多嵌套几层
 TEXT_MAX, TITLE_LEN, BRIEF_LEN = 200, 60, 200
 VALUE_MAX = 200               # value 类参数是文字时最多多少字
 CARD_TITLE, CARD_LINES, CARD_LINE_LEN, BUTTON_LEN = 120, 40, 2100, 12
 CHANGED_MSG = "情况和出卡片的时候不一样了，没有执行。请重新说一遍"
+FIELD_TYPES = ("text", "bool", "choice")      # 卡片上一组可以改的项，每项是这三种之一
+FIELDS_MAX, FIELD_TEXT_MAX, FIELD_CHOICES_MAX = 20, 500, 50
 MAX_ITEMS_DEFAULT = 20
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,30}$")
 _PARAM_RE = re.compile(r"^[a-z][a-z0-9_]{0,30}$")
@@ -131,7 +134,16 @@ def _clean_args(tool, args):
         elif p["kind"] == "project":
             if not isinstance(v, str) or v not in _projects():
                 return None, f"参数「{p['label']}」要填登记过的项目名"
-        elif p["kind"] == "value":
+        elif p["kind"] == "any" and isinstance(v, (list, dict)):
+            if _depth(v) > ANY_DEPTH:
+                return None, f"参数「{p['label']}」嵌套得太深"
+            try:
+                size = len(json.dumps(v, ensure_ascii=False))
+            except (TypeError, ValueError):
+                return None, f"参数「{p['label']}」里有不认识的值"
+            if size > ANY_MAX:
+                return None, f"参数「{p['label']}」太大，这么大的改动请到档案页做"
+        elif p["kind"] in ("value", "any"):
             if isinstance(v, str):
                 v = v.strip()[:VALUE_MAX]
                 if not v:
@@ -142,6 +154,14 @@ def _clean_args(tool, args):
                 return None, f"参数「{p['label']}」只能是是否、数字或文字"
         out[name] = v
     return out, ""
+
+
+def _depth(v):
+    if isinstance(v, dict):
+        return 1 + max((_depth(x) for x in v.values()), default=0)
+    if isinstance(v, list):
+        return 1 + max((_depth(x) for x in v), default=0)
+    return 0
 
 
 def call(name, args, env=None):
@@ -193,9 +213,31 @@ def _card(t, clean, env):
         p = next(p for p in t["params"] if p["name"] == e["name"])
         edit = {"name": p["name"], "label": str(e.get("label") or p["label"])[:40], "max": int(p["max"] or TEXT_MAX),
                 "value": clean.get(p["name"], ""), "must": bool(e.get("must"))}
+    # 一组可以改的项：每项的值在点按钮时交回来，放进 into 指的那个参数（必须是声明过的 any 类参数）里。
+    # 它们和 edit 一样不算进摘要：本来就是给使用者改的。
+    anys = {p["name"] for p in t["params"] if p["kind"] == "any"}
+    fields = []
+    for f in got.get("fields") or []:
+        if not isinstance(f, dict) or f.get("type") not in FIELD_TYPES or f.get("into") not in anys or not str(f.get("name") or "").strip():
+            continue
+        v = f.get("value")
+        fields.append({"name": str(f["name"]).strip()[:80], "label": str(f.get("label") or f["name"])[:40], "type": f["type"],
+                       "choices": [str(c) for c in f.get("choices") or []][:FIELD_CHOICES_MAX],
+                       "value": v if isinstance(v, (bool, int, float, str)) else "", "into": f["into"]})
     return {"title": title, "lines": lines, "note": str(got.get("note") or "").strip()[:CARD_LINE_LEN], "edit": edit,
+            "fields": fields[:FIELDS_MAX],
             "button": str(got.get("button") or "做").strip()[:BUTTON_LEN] or "做", "helper": t["helper_label"],
             "args": clean, "sig": _sig(title, lines)}
+
+
+def field_problem(field, value):
+    """卡片上一项的值合不合它的类型。合规返回空串。"""
+    kind = field.get("type")
+    if kind == "bool":
+        return "" if isinstance(value, bool) else "要选是或否"
+    if kind == "choice":
+        return "" if isinstance(value, str) and value in (field.get("choices") or []) else "要从可选的里面选一个"
+    return "" if isinstance(value, str) and len(value) <= FIELD_TEXT_MAX else f"要填文字，最多 {FIELD_TEXT_MAX} 个字"
 
 
 def _write_tool(name, out):

@@ -36,9 +36,14 @@ class Base(DataDirCase):
         self.mine = {"req": [], "build": []}
         self.names = {"merge": "合并到主分支", "push": "推送", "jira": "改工单状态", "reply": "回群"}
 
+        self.vias = []                     # 调任务引擎的入口时带的「从哪来」
+
         def api(name):
             def fn(action, body):
-                self.calls.append((name, action, json.loads(json.dumps(body))))
+                body = json.loads(json.dumps(body))
+                if name == "auto":
+                    self.vias.append(body.pop("via", None))
+                self.calls.append((name, action, body))
                 return self.answers.get((name, action), (True, {"ok": True, "msg": action + " 好了"}))
             return fn
 
@@ -82,10 +87,21 @@ class TestAllWriteTools(Base):
         names = {n for n, t in chattools.TOOLS.items() if t["writes"]}
         self.assertEqual(names, {"conf_set", "conf_reset", "todo_done", "promise_act", "task_act", "reopen_act",
                                  "dispatch_req", "dispatch_jira", "dispatch_build", "dispatch_manual", "op_run", "reply_send",
-                                 "page_save", "archive_add"})
+                                 "page_save", "archive_add", "page_custom"})
         for n in names:
             self.assertFalse(chattools.call(n, {})["ok"], n)
         self.assertEqual(self.calls, [])
+
+    def test_every_call_to_the_task_engine_says_it_came_from_chat(self):
+        self.tasks += [task("t1", "awaiting"), task("t2", "review", plan={"approve": [], "reply": False, "off": {}})]
+        self.reqs.append(req("m1"))
+        self.mine["req"].append("m1")
+        self.do("task_act", id="t1", act="go")
+        self.do("task_act", id="t2", act="approve")
+        self.do("task_act", id="t2", act="rework", text="不对")
+        self.do("dispatch_req", id="m1")
+        self.do("dispatch_manual", project=P, title="合成", prompt="合成的说明")
+        self.assertEqual((len(self.calls), self.vias), (5, ["chat"] * 5))
 
     def test_unbound_entries_give_no_card(self):
         extend.unbind("auto_api", "promise_api", "reply_api", "mark_handled")
@@ -103,9 +119,11 @@ class TestConf(Base):
         conf.define("t.w.flag", False, scope="project", label="合成开关")
         conf.define("t.w.deny", 3, scope="personal", label="合成底线", floor=lambda default, v: v <= default)
         conf.define("t.w.team", "a", scope="team", label="合成团队项")
+        conf.define("t.w.list", ["甲"], scope="personal", label="合成清单")
+        conf.define("t.w.map", {}, scope="project", label="合成键值表", check=lambda v: "" if all(isinstance(x, str) for x in v.values()) else "值要是文字")
 
     def tearDown(self):
-        for k in ("t.w.num", "t.w.flag", "t.w.deny", "t.w.team"):
+        for k in ("t.w.num", "t.w.flag", "t.w.deny", "t.w.team", "t.w.list", "t.w.map"):
             conf._DEFS.pop(k, None)
         super().tearDown()
 
@@ -152,6 +170,54 @@ class TestConf(Base):
         conf.put("personal", "t.w.num", 25)
         r = chattools.execute("conf_set", c["args"], c["sig"])
         self.assertEqual((r["ok"], r["stale"], conf.get("t.w.num")), (False, True, 25))
+
+    def test_list_card_shows_what_is_added_and_removed(self):
+        conf.put("personal", "t.w.list", ["甲", "乙"])
+        c = self.card("conf_set", key="t.w.list", value=["乙", "丙", "丁"])
+        self.assertEqual(c["lines"], ["设置：合成清单（t.w.list）", "加：丙", "加：丁", "去掉：甲", "改在：个人这一层"])
+        r = self.do("conf_set", key="t.w.list", value=["乙", "丙", "丁"])
+        self.assertEqual((r["ok"], conf.get("t.w.list")), (True, ["乙", "丙", "丁"]))
+
+    def test_map_card_shows_added_removed_and_changed_keys(self):
+        conf.put("project", "t.w.map", {"a": "1", "b": "2", "c": "3"}, project=P)
+        c = self.card("conf_set", key="t.w.map", value={"a": "1", "b": "20", "d": "4"}, scope="project", project=P)
+        self.assertEqual(c["lines"], ["设置：合成键值表（t.w.map）", "加：d = 4", "去掉：c（原来是 3）", "改：b：2 → 20", "改在：项目「DemoProj」这一层"])
+        self.do("conf_set", key="t.w.map", value={"a": "1", "b": "20", "d": "4"}, scope="project", project=P)
+        self.assertEqual(conf.get("t.w.map", project=P), {"a": "1", "b": "20", "d": "4"})
+
+    def test_list_and_map_written_as_text_are_read(self):
+        self.assertIn("加：乙", self.card("conf_set", key="t.w.list", value='["甲", "乙"]')["lines"])
+
+    def test_list_and_map_refusals(self):
+        self.no_card("conf_set", "和现在的值一样", key="t.w.list", value=["甲"])
+        self.no_card("conf_set", "要填清单", key="t.w.list", value={"a": 1})
+        self.no_card("conf_set", "要填清单", key="t.w.list", value="不是清单")
+        self.no_card("conf_set", "值要是文字", key="t.w.map", value={"a": 5}, scope="project", project=P)
+        self.no_card("conf_set", "太大", key="t.w.list", value=["长" * 300] * 20)
+        self.no_card("conf_set", "太深", key="t.w.map", value={"a": {"b": {"c": {"d": {"e": 1}}}}}, scope="project", project=P)
+
+    def test_many_changes_are_cut_and_point_to_the_archive_page(self):
+        c = self.card("conf_set", key="t.w.list", value=["项%02d" % i for i in range(30)])
+        self.assertTrue(any("还有" in x and "没有列出" in x for x in c["lines"]))
+        self.assertTrue(any("档案页" in x for x in c["lines"]))
+
+    def test_settings_that_decide_what_may_be_done_stay_locked(self):
+        import schedule                                                        # noqa: F401  登记定时任务那一项
+        for key, value in (("commands", {"x": {"argv": ["tool"], "writes": False}}), ("ops.auto", ["触发构建"]),
+                           ("jenkins.jobs", {"x": {"url": "https://ci.example.test/job/x", "kind": "daily"}}), ("schedule.items", [])):
+            r = chattools.propose("conf_set", {"key": key, "value": value, "scope": "project" if conf._DEFS[key]["scope"] == "project" else "personal",
+                                               "project": P})
+            self.assertFalse(r["ok"], key)
+            self.assertIn("不能在对话里改", r["msg"], key)
+            self.assertFalse(chattools.propose("conf_reset", {"key": key, "scope": "project", "project": P})["ok"], key)
+
+    def test_always_confirm_list_can_only_grow(self):
+        conf.put("project", "ops.always_confirm", ["甲操作"], project=P)
+        c = self.card("conf_set", key="ops.always_confirm", value=["甲操作", "乙操作"], scope="project", project=P)
+        self.assertIn("加：乙操作", c["lines"])
+        self.no_card("conf_set", "只能加", key="ops.always_confirm", value=["乙操作"], scope="project", project=P)
+        self.no_card("conf_set", "只能加", key="ops.always_confirm", value=[], scope="project", project=P)
+        self.assertFalse(chattools.propose("conf_reset", {"key": "ops.always_confirm", "scope": "project", "project": P})["ok"])
 
     def test_reset(self):
         self.no_card("conf_reset", "没有单独设过", key="t.w.num")
@@ -432,7 +498,7 @@ class TestOpRun(Base):
 
     def test_unknown_or_missing_params(self):
         self.no_card("op_run", "没有叫这个名字", name="不存在的操作", project=P)
-        self.no_card("op_run", "还要填参数（构建任务）", name="合成打包", project=P)
+        self.no_card("op_run", "档案里还没有登记", name="合成打包", project=P)       # 要选构建任务，但一个都没登记
 
     def test_card_then_run_record_is_created_and_started(self):
         c = self.card("op_run", name="合成巡检", project=P)
@@ -445,6 +511,60 @@ class TestOpRun(Base):
         self.assertEqual((len(runs), runs[0]["op"], runs[0]["project"], runs[0]["started"]), (1, "合成巡检", P, True))
         self.assertTrue(r["ok"], r)
         self.assertIn(runs[0]["id"], r["msg"])
+
+    def jobs(self):
+        conf.put("project", "jenkins.jobs", {
+            "日常包": {"url": "https://ci.example.test/job/daily", "kind": "daily", "params": {"BRANCH": "main", "CLEAN": False, "ENV": "dev"},
+                       "param_defs": {"BRANCH": {"type": "text"}, "CLEAN": {"type": "bool"}, "ENV": {"type": "choice", "choices": ["dev", "prod"]}}},
+            "发布包": {"url": "https://ci.example.test/job/release", "kind": "release", "params": {}}}, project=P)
+        self.built = []
+        runner.DEPS.update({"jenkins_build": lambda url, params: (self.built.append((url, dict(params))), (True, "已触发"))[1]})
+
+    def fields(self, c):
+        return [(f["name"], f["type"], f["value"], f["into"]) for f in c["fields"]]
+
+    def test_missing_param_becomes_a_choice_on_the_card(self):
+        self.jobs()
+        c = self.card("op_run", name="合成打包", project=P)
+        self.assertEqual(self.fields(c), [("job", "choice", "", "given")])
+        self.assertEqual(c["fields"][0]["choices"], ["日常包", "发布包"])
+        self.assertTrue(any("还没有选全" in x for x in c["lines"]))
+        r = chattools.execute("op_run", c["args"], c["sig"])                    # 没选就点：不建运行记录
+        self.assertEqual((r["ok"], runner.list_all()), (False, []))
+        self.assertIn("还差参数", r["msg"])
+
+    def test_given_job_brings_its_build_params_as_fields(self):
+        self.jobs()
+        c = self.card("op_run", name="合成打包", project=P, given={"job": "日常包"}, build={"BRANCH": "feature/x"})
+        self.assertEqual(self.fields(c), [("job", "choice", "日常包", "given"), ("BRANCH", "text", "feature/x", "build"),
+                                          ("CLEAN", "bool", False, "build"), ("ENV", "choice", "dev", "build")])
+        self.assertFalse(any("feature/x" in x for x in c["lines"]))            # 可以改的值不在卡片的固定文字里
+        same = self.card("op_run", name="合成打包", project=P, given={"job": "日常包"}, build={"BRANCH": "别的分支"})
+        self.assertEqual(c["sig"], same["sig"])
+
+    def test_run_sends_the_changed_build_params_and_is_logged_as_typed(self):
+        self.jobs()
+        c = self.card("op_run", name="合成打包", project=P, given={"job": "日常包"})
+        args = dict(c["args"], build={"BRANCH": "feature/x", "CLEAN": True, "ENV": "dev"})     # 使用者在卡片上改的
+        r = chattools.execute("op_run", args, c["sig"])
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(self.built, [("https://ci.example.test/job/daily", {"BRANCH": "feature/x", "CLEAN": True, "ENV": "dev"})])
+        self.assertEqual(runner.list_all()[0]["src"], "text")
+
+    def test_bad_build_values(self):
+        self.jobs()
+        self.no_card("op_run", "只能是", name="合成打包", project=P, given={"job": "日常包"}, build={"ENV": "staging"})
+        self.no_card("op_run", "没有这些可以改的构建参数", name="合成打包", project=P, given={"job": "日常包"}, build={"SECRET": "x"})
+        c = self.card("op_run", name="合成打包", project=P, given={"job": "日常包"})
+        r = chattools.execute("op_run", dict(c["args"], build={"CLEAN": "yes"}), c["sig"])
+        self.assertEqual((r["ok"], self.built), (False, []))
+
+    def test_release_job_still_stops_for_its_own_confirm(self):
+        self.jobs()
+        c = self.card("op_run", name="合成打包", project=P, given={"job": "发布包"})
+        r = chattools.execute("op_run", c["args"], c["sig"])
+        self.assertEqual((self.built, runner.list_all()[0]["status"]), ([], "waiting_confirm"))
+        self.assertIn("等你确认", r["msg"])
 
     def test_unwired_runner_is_reported_as_it_is(self):
         r = self.do("op_run", name="合成巡检", project=P)

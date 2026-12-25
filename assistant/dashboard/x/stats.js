@@ -656,7 +656,8 @@
     var c = cur.cost || {};
     return panel("花费", "美元", el("div", { cls: "x-facts" }, [
       fact("本周总花费", money(c.total), ""),
-      fact("每件完成事项平均", money(c.per_done), "")
+      fact("每件完成事项平均", money(c.per_done), ""),
+      fact("对话", money((cur.chat || {}).cost), ((cur.chat || {}).turns || 0) + " 轮，不算在上面的总花费里")
     ]));
   }
 

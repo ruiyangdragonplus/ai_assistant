@@ -21,8 +21,9 @@ import store
 APPLY = ("merge", "push", "jira", "reply", "rebuild")
 # 这些动作不代表任务又动起来了：它们出现时不去结算「是不是已经完成」
 PASSIVE = APPLY + ("authorize", "await_review", "mark_handled", "apply", "auto_apply", "auto_apply_wait",
-                   "auto_merge_guard", "card_send", "card_click", "card_note", "start_card", "late_cleanup")
+                   "auto_merge_guard", "card_send", "card_click", "card_note", "start_card", "late_cleanup", "via")
 # 紧跟在这些动作后面的「打回」是系统自己续改，不是使用者打回
+VIA_WINDOW_S = 5             # 「这个动作是从对话里做的」的标记，只管紧接着的那一次介入
 SYSTEM_FOLLOWUPS = ("res_update", "req_update", "follow_update", "desktop_activity", "wt_changed", "refresh", "compile")
 FOLLOWUP_WINDOW_S = 15
 TICKET_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*-\d+$")
@@ -110,7 +111,8 @@ class _Out:
         st["opened"], st["closed"] = True, ""
         created = t.get("created_ts")
         ts = min(created, self.ts) if first and isinstance(created, (int, float)) else self.ts
-        src = "auto" if t.get("auto") else "text" if t.get("source") == "manual" else "button"
+        typed = t.get("source") == "manual" or (t.get("meta") or {}).get("via") == "chat"      # 手动派的、对话里派的
+        src = "auto" if t.get("auto") else "text" if typed else "button"
         self.add("open", ts=ts, who="assistant", src=src, rung=1, title=t.get("title"), refs={"task": [t.get("id")]})
 
     def close(self, end, ts=None, outcome=None, reason=None, rung=None):
@@ -156,10 +158,16 @@ def translate(rec, task, st):
         o.settle_done()
 
     def intervene(by, src="button"):
+        mark, mark_ts = st.pop("via", ""), float(st.pop("via_ts", 0) or 0)
+        if src == "button" and mark == "chat" and 0 <= o.ts - mark_ts <= VIA_WINDOW_S:
+            src = "text"                # 紧挨着一条「从对话里做的」标记：这一次不是在面板上点的
         o.ensure_open()
         st["interv"] = int(st.get("interv") or 0) + 1
         o.add("intervene", by=by, src=src)
 
+    if a == "via":                      # 标记本身不算一件事：只记下来，给紧接着的那一次介入用
+        st["via"], st["via_ts"] = detail.strip(), o.ts
+        return o.events
     if a == "create":
         o.ensure_open()
     elif a == "round":
@@ -175,11 +183,12 @@ def translate(rec, task, st):
         gate, via = _auth(detail)
         if gate == "start":
             st["start_via"] = via
-        elif gate in ("accept", "reply") and via in ("card", "panel") and o.ts - float(st.get("approve_ts") or 0) > 5:
+        elif gate in ("accept", "reply") and via in ("card", "panel", "chat") and o.ts - float(st.get("approve_ts") or 0) > 5:
             st["approve_ts"] = o.ts         # 一次点击会连着记验收和回群两条授权，只算一次介入
-            intervene("approve", "card" if via == "card" else "button")
+            intervene("approve", "card" if via == "card" else "text" if via == "chat" else "button")
     elif a in ("start_confirm", "start_reject") and ok:
-        src = "card" if st.pop("start_via", "") == "card" else "button"
+        start_via = st.pop("start_via", "")
+        src = "card" if start_via == "card" else "text" if start_via == "chat" else "button"
         intervene("confirm_start" if a == "start_confirm" else "decline_start", src)
         if a == "start_reject":
             o.close("cancelled")
