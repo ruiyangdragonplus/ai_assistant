@@ -214,7 +214,7 @@
 | 状态 | 最近一次构建的编号、结果、是否还在跑、开始时间、地址 |
 | 自带的动作 | 触发构建。对应已有的执行器 `jenkins_build` |
 | 已有的基础 | `jenkins.py` 有带凭证的请求函数，并且只允许请求配置里的那一台；有读单次构建的函数和触发函数 |
-| 要补的 | 列任务和参数定义的函数、读一批任务最近一次构建的函数。都只发读请求 |
+| 要补的 | 列任务和参数定义、读一批任务最近一次构建。都只发读请求。写在接入模块里，经 `jenkins.py` 已有的请求函数发出去，不改 `jenkins.py`（开工计划 T1） |
 
 ### 6.3 扫描的结果能用来做什么
 
@@ -231,6 +231,9 @@
 | `connect.scan_max_objects` | 个人 | 200 | 一次扫描最多收多少个对象，超过的截断并在结果里说明 |
 | `connect.scan_max_depth` | 个人 | 4 | 文件夹最多往下找几层 |
 | `connect.state_cache_s` | 个人 | 20 | 状态的缓存时间，秒。连点刷新时不重复请求 |
+| `connect.scan_max_requests` | 个人 | 50 | 一次扫描最多发多少个请求 |
+| `connect.timeout_s` | 个人 | 15 | 每个请求最多等多少秒 |
+| `connect.register_max` | 个人 | 20 | 一张“登记到档案”的卡片最多登记多少个对象 |
 
 ---
 
@@ -404,9 +407,10 @@
 | `assistant/dashboard/connect_jenkins.py` | 构建系统的列对象、读状态、动作说明 |
 | `assistant/dashboard/pages.py` | 页面声明的校验、保存、读取、归类、重新扫描的对比、接口 |
 | `assistant/dashboard/x/pages.js`、样式 | 生成的标签 |
-| `assistant/dashboard/jenkins.py` | 加两个只读函数。这个文件上游也有，改动只加不改 |
-| `chattools.py` | 加扫描、登记到档案、保留页面三个工具 |
-| `assistant/tests/test_connect.py`、`test_pages.py` | 全部用假的请求函数 |
+| `assistant/dashboard/chatscan.py` | 对话的工具：看来源、扫描、看页面、保留页面、登记到档案 |
+| `assistant/tests/test_connect.py`、`test_pages.py`、`test_chatscan.py` | 全部用假的请求函数 |
+
+`jenkins.py` 和 `server.py` 不动。对话页右边的实时预览这一版不做，改成卡片上用文字列出页面会放什么。细节见开工计划 `../plans/2026-12-25-assistant-chat-step3-scan.md`。
 
 做到什么算完：
 
@@ -480,6 +484,7 @@
 | `chat.max_cards_per_turn` | 个人 | 3 | `chat.py` | 第二版 |
 | `connect.enabled` | 个人 | 否 | `connect.py` | 第三版 |
 | `connect.scan_max_objects`、`connect.scan_max_depth`、`connect.state_cache_s` | 个人 | 200、4、20 | `connect.py` | 第三版 |
+| `connect.scan_max_requests`、`connect.timeout_s`、`connect.register_max` | 个人 | 50、15、20 | `connect.py` | 第三版 |
 | `pages.enabled` | 个人 | 否 | `pages.py` | 第三版 |
 | `pages.max` | 个人 | 12 | `pages.py` | 第三版 |
 
