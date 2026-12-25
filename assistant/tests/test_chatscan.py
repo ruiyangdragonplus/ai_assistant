@@ -412,3 +412,78 @@ class TestPageCustomKit(Base):
         text = "\n".join(c["lines"])
         self.assertIn("没有能点的东西", text)
         self.assertNotIn("用到的交互", text)
+
+
+class TestSeeCustom(Base):
+    """要在原来的基础上改界面，模型得先看得到原来写的是什么。真实模型试用时发现：看不到的时候它会从头重写，把没说要动的地方丢掉。"""
+
+    def setUp(self):
+        super().setUp()
+        conf.put("personal", "pages.custom_enabled", True)
+        self.do("page_save", scan=self.scan_id(), title="构建一览")
+        self.pid = pages.list_all()[0]["id"]
+
+    def see(self, env=None):
+        r = chattools.call("page_custom_get", {"page": self.pid}, env or {})
+        self.assertTrue(r["ok"], r)
+        return r
+
+    def test_registered_as_read_only(self):
+        t = next(t for t in chattools.describe() if t["name"] == "page_custom_get")
+        self.assertFalse(t["writes"])
+        self.assertIn("看界面", next(t["desc"] for t in chattools.describe() if t["name"] == "page_custom"))
+
+    def test_nothing_yet(self):
+        r = self.see()
+        self.assertEqual(r["items"], [])
+        self.assertIn("没有助手写的界面", r["note"])
+        self.assertIn("没有这个页面", chattools.call("page_custom_get", {"page": "p-nope"}, {})["note"])
+
+    def test_what_is_on_the_page(self):
+        self.do("page_custom", page=self.pid, html="<p>{{count}} 个</p>")
+        r = self.see()
+        self.assertEqual([(i["where"], i["html"]) for i in r["items"]], [("页面上现在的", "<p>{{count}} 个</p>")])
+
+    def test_a_card_not_clicked_yet_comes_first(self):
+        self.do("page_custom", page=self.pid, html="<p>旧的</p>")
+        env = {"pending": [{"tool": "page_custom", "args": {"page": "p-other", "html": "<p>别的页面</p>"}},
+                           {"tool": "page_custom", "args": {"page": self.pid, "html": "<p>更早的卡片</p>"}},
+                           {"tool": "page_custom", "args": {"page": self.pid, "html": "<p>最新的卡片</p>"}},
+                           {"tool": "page_save", "args": {"title": "x"}}]}
+        r = self.see(env)
+        self.assertEqual([i["html"] for i in r["items"]], ["<p>最新的卡片</p>", "<p>旧的</p>"])
+        self.assertIn("还没点", r["items"][0]["where"])
+
+    def test_switch_off(self):
+        self.do("page_custom", page=self.pid, html="<p>x</p>")
+        conf.put("personal", "pages.custom_enabled", False)
+        r = self.see()
+        self.assertEqual(r["items"], [])
+        self.assertIn("没有开启", r["note"])
+
+    def test_page_list_says_what_the_page_has(self):
+        row = chattools.call("page_list", {})["items"][0]
+        self.assertEqual((row["trigger"], row["custom"]), ("没有允许触发", "没有"))
+        self.do("page_custom", page=self.pid, html="<p>x</p>")
+        pages.set_actions(self.pid, True)
+        row = chattools.call("page_list", {})["items"][0]
+        self.assertEqual((row["trigger"], row["custom"]), ("允许触发", "有助手写的界面"))
+
+    def test_the_conversation_hands_over_its_pending_cards(self):
+        html = "<p>{{count}} 个</p>"
+        seen = []
+
+        def model(prompt):
+            seen.append(prompt)
+            if len(seen) == 1:
+                return True, reply(calls=[{"tool": "page_custom", "args": {"page": self.pid, "html": html}}]), 0.0
+            if "已经拿到的工具结果" not in prompt:
+                return True, reply(calls=[{"tool": "page_custom_get", "args": {"page": self.pid}}]), 0.0
+            return True, reply("看到了"), 0.0
+
+        rec, _ = chat.turn(None, "写个界面", "", deps={"model": model})
+        self.assertEqual(len(rec["turns"][-1]["cards"]), 1)
+        rec, _ = chat.turn(rec["id"], "再改改", "", deps={"model": model})
+        got = next(c for c in rec["turns"][-1]["calls"] if c["tool"] == "page_custom_get")
+        self.assertEqual([i["html"] for i in got["items"]], [html])
+        self.assertIn(html, seen[-1])                         # 原文真的交到了模型手里

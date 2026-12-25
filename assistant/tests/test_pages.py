@@ -479,6 +479,18 @@ class TestCanon(Base):
         self.assertIn("合成页面：共 4 个，失败 1 个", html)
         self.assertIn('<div class="row success" title="apps"><b>demo-daily</b>', html)
 
+    def test_single_quotes_in_markers_are_accepted(self):
+        """真实模型把界面写在 JSON 里，双引号要转义，它有时候改用单引号。"""
+        text = ("<p>失败 {{count state='failure'}} 个</p>{{#each objects project='DemoProj'}}"
+                "<b>{{name}}{{#if state='failure'}}!{{/if}}</b>{{/each}}")
+        out = pages.custom_canon(text)[0]
+        self.assertNotIn("'", out)
+        self.assertIn('{{count state="failure"}}', out)
+        self.assertIn('{{#each objects project="DemoProj"}}', out)
+        self.assertIn('{{#if state="failure"}}', out)
+        self.assertEqual(pages.custom_canon(out)[0], out)
+        self.assertEqual(pages.custom_problem(text), "")
+
     def test_css_braces_do_not_look_like_markers(self):
         out, why = self.canon("<style>@media (min-width:1px){.c{padding:2px}}</style><p>{{count}}</p>")
         self.assertEqual(why, "")

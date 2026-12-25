@@ -80,7 +80,32 @@ def _scan(a, env):
 def _page_list(a, env):
     if not pages.enabled():
         return {"items": [], "note": "页面没有开启"}
-    return {"items": [{"id": p["id"], "title": p["title"], "count": p["count"]} for p in pages.list_all()]}
+    out = []
+    for p in pages.list_all():
+        decl = pages.get(p["id"]) or {}
+        out.append({"id": p["id"], "title": p["title"], "count": p["count"],
+                    "trigger": "允许触发" if pages.has_block(decl, "actions") else "没有允许触发",
+                    "custom": "有助手写的界面" if pages.custom_text(decl) else "没有"})
+    return {"items": out}
+
+
+def _custom_get(a, env):
+    """助手写的那一块现在的原文。接着改的时候要在原文上改，看不到就只能从头重写。"""
+    if not conf.get("pages.custom_enabled"):
+        return {"items": [], "note": "「助手写的界面」没有开启"}
+    decl = pages.get(a["page"]) if pages.enabled() else None
+    if not decl:
+        return {"items": [], "note": "没有这个页面。先用「看页面」看看有哪些"}
+    items = []
+    for c in reversed((env or {}).get("pending") or []):          # 最新的一张在最后
+        args = c.get("args") or {}
+        if c.get("tool") == "page_custom" and args.get("page") == decl["id"] and args.get("html"):
+            items.append({"id": decl["id"], "where": "这次对话里还没点的卡片上的（比页面上的新，使用者看着的是这一份）",
+                          "html": args["html"]})
+            break
+    if pages.custom_text(decl):
+        items.append({"id": decl["id"], "where": "页面上现在的", "html": pages.custom_text(decl)})
+    return {"items": items, "note": "" if items else "这个页面上现在没有助手写的界面"}
 
 
 # ---------- 保留页面 ----------
@@ -145,14 +170,18 @@ CUSTOM_HELP = ("内容只能是结构和样式：div、span、p、h1 到 h4、ul
                "{{#each objects}}…{{/each}} 对每个对象重复一遍，里面能用 {{name}} {{path}} {{project}} {{state}} {{state_code}} "
                "{{number}} {{when}}，可以加条件如 {{#each objects project=\"某项目\" state=\"failure\"}}；"
                "循环里还能用 {{#if state=\"failure\"}}…{{/if}}。状态的代号有 success failure unstable aborted running never。"
-               "属性里只能用不带条件的取值（如 class=\"row {{state_code}}\"）；不能写注释；文字里的尖括号写成 &lt;。")
+               "属性里只能用不带条件的取值（如 class=\"row {{state_code}}\"）；不能写注释；文字里的尖括号写成 &lt;。"
+               "面板有深色和浅色两种主题，文字的颜色由面板定、跟着主题变：不要设文字颜色，也不要给内容铺不透明的背景色（浅色的底上字会看不见）；"
+               "要醒目就用边框的颜色，或者半透明的底色（如 background:rgba(220,60,60,.15)）。"
+               "使用者要在已有界面的基础上改时，先用「看界面」拿到原文，在原文上改，没说要动的地方保持原样；新的卡片是整块换掉旧的。")
 KIT_HELP = ("界面里还可以用面板提供的交互，在标签上写标记就行，你不能写脚本："
             "循环里每个对象最外面的元素写 data-item（必须写在 {{#each objects}} 里面）；"
             "一个空的容器写 data-filter=\"state\" 或 data-filter=\"project\"，那里会出现一排筛选的选项；"
             "空容器写 data-search 会出现按名字找的输入框；空容器写 data-sort=\"name state when\"（可以只写其中几个）会出现排序的选项；"
             "空元素写 data-count 会显示现在看得见的对象个数；"
             "要几种视图切换：一个空容器写 data-views，每块内容写 data-view=\"名字\"，一次只显示一块；"
-            "对象里面放一个空元素写 data-run，这个对象能触发时那里会出现「触发」按钮（预览和确认在页面的清单里做）。"
+            "对象里面放一个空元素写 data-run，这个对象能触发时那里会出现「触发」按钮（预览和确认在页面的清单里做）；"
+            "页面上要打开了「允许触发」才有按钮，开没开在「看页面」的结果里，没开就提醒使用者到那个页面上点一下「允许触发」。"
             "折叠展开用 details 和 summary 两个标签。")
 CUSTOM_HEAD = 300
 
@@ -274,7 +303,9 @@ register("scan", "扫描", "只读地看一个外部系统里有哪些对象（�
          "不给 folders 时只看最顶上一层，返回顶层有哪些文件夹。使用者没说看哪里时先这样看一眼，或者问他。", [
              {"name": "kind", "kind": "choice", "label": "来源", "required": True, "choices": sorted(connect.SOURCES)},
              {"name": "folders", "kind": "text", "label": "文件夹路径", "max": 500}, _MATCH], _scan)
-register("page_list", "看页面", "列出已经保留的页面。", [], _page_list)
+register("page_list", "看页面", "列出已经保留的页面，以及每个页面上允不允许触发、有没有助手写的界面。", [], _page_list)
+register("page_custom_get", "看界面", "看一个页面上助手写的那一块的原文，以及这次对话里还没点的卡片上的那一份。要改已有的界面时先用它。"
+         "page 用「看页面」结果里的编号。", [{"name": "page", "kind": "text", "label": "页面编号", "required": True}], _custom_get)
 register("page_save", "保留页面", "把一次扫描的结果保留成一个只读的页面，左侧多一个标签。scan 用「扫描」结果里第一条的编号。"
          "project、match 用来只放一部分对象；不给就全放。actions 填 on 时页面上有触发构建的按钮，使用者没说要就不要填。", [
              _SCAN, {"name": "title", "kind": "text", "label": "标题", "required": True, "max": pages.TITLE_MAX},

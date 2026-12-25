@@ -413,7 +413,8 @@ class _Canon(HTMLParser):
             self.out.append(_html.escape(data[pos:m.start()], quote=False))
             if re.search(r"[<>&]", m.group(0)):
                 self.fail("取值的写法里不能有尖括号和 &")
-            self.out.append(m.group(0))
+            # 条件用单引号写的，换成双引号：界面写在 JSON 里时双引号要转义，模型有时候改用单引号
+            self.out.append(re.sub(r"='([^'\"{}]*)'", r'="\1"', m.group(0)))
             pos = m.end()
         self.out.append(_html.escape(data[pos:], quote=False))
 
@@ -494,6 +495,11 @@ def kit_script():
 
 def _custom_block(decl):
     return next((b for b in decl.get("blocks") or [] if b.get("type") == "custom"), None)
+
+
+def custom_text(decl):
+    """页面上助手写的那一块的原文。没有就是空串。"""
+    return str((_custom_block(decl) or {}).get("html") or "")
 
 
 def render_custom(decl, states, kit=False):

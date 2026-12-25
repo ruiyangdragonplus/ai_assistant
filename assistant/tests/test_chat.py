@@ -75,7 +75,7 @@ class TestParse(Base):
 
     def test_not_json_becomes_the_reply(self):
         p = chat.parse("  直接说了一句话  ")
-        self.assertEqual(p, {"say": "直接说了一句话", "calls": [], "cannot": False})
+        self.assertEqual(p, {"say": "直接说了一句话", "calls": [], "cannot": False, "raw": True})     # raw：没有找到 JSON
         self.assertEqual(len(chat.parse("长" * 5000)["say"]), chat.SAY_LEN)
         self.assertEqual(chat.parse(None)["say"], "")
 
@@ -186,6 +186,33 @@ class TestTurn(Base):
         self.assertEqual([c["ok"] for c in calls], [False, False])
         self.assertIn("没有这个工具", m.prompts[1])
         self.assertIn("没有执行", m.prompts[1])
+
+    def test_tool_markup_instead_of_json_gets_one_more_try(self):
+        """真实模型偶尔不写要求的 JSON，写成别的调用工具的记号。这种不当成回话给使用者看，提醒一次再问。"""
+        junk = '<invoke name="task_list">\n</invoke>\n\n<invoke name="todo_list">\n</invoke>'
+        m = FakeModel(junk, reply("有 1 个待审核"))
+        rec, _ = self.say(m)
+        t = rec["turns"][0]
+        self.assertEqual((t["kind"], t["say"], t["calls"]), ("chat", "有 1 个待审核", []))
+        self.assertEqual(len(m.prompts), 2)
+        self.assertIn("不是要求的 JSON", m.prompts[1])
+        self.assertNotIn("不是要求的 JSON", m.prompts[0])
+
+    def test_tool_markup_to_the_end_is_an_error_not_a_reply(self):
+        conf.put("personal", "chat.max_rounds", 2)
+        junk = '<invoke name="none">\n</invoke>\n{"say": "坏的 JSON", "calls": [{'
+        m = FakeModel(junk, junk, junk)
+        rec, _ = self.say(m)
+        t = rec["turns"][0]
+        self.assertEqual(len(m.prompts), 2)
+        self.assertEqual(t["kind"], "error")
+        self.assertNotIn("<invoke", t["say"])
+        self.assertIn("格式不对", t["say"])
+
+    def test_plain_text_reply_is_still_a_reply(self):
+        m = FakeModel("没有任务。")                                    # 没写成 JSON 的普通回话照旧当回话
+        rec, _ = self.say(m)
+        self.assertEqual((rec["turns"][0]["kind"], rec["turns"][0]["say"], len(m.prompts)), ("chat", "没有任务。", 1))
 
     def test_rounds_run_out(self):
         conf.put("personal", "chat.max_rounds", 2)

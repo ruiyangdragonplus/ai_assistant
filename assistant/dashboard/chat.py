@@ -47,7 +47,7 @@ def _between(lo, hi):
 
 conf.define("chat.enabled", False, scope="personal", label="对话",
             help="在面板里打字问情况，助手用只读的工具看数据后回答。会调用模型，会花钱。关着时不调模型。")
-conf.define("chat.max_rounds", 3, scope="personal", check=_between(1, 6), label="对话：一句话里模型最多被调几次")
+conf.define("chat.max_rounds", 4, scope="personal", check=_between(1, 6), label="对话：一句话里模型最多被调几次")
 conf.define("chat.max_calls_per_turn", 6, scope="personal", check=_between(1, 20), label="对话：一句话里最多执行几次工具")
 conf.define("chat.max_turns", 40, scope="personal", check=_between(5, 200), label="对话：一次对话最多多少轮",
             help="到了以后要新开一次对话。")
@@ -146,7 +146,7 @@ def parse(text):
             return {"say": (say if isinstance(say, str) else "").strip()[:SAY_LEN], "calls": calls[:CALLS_PER_REPLY],
                     "cannot": obj.get("cannot") is True}
         pos = text.find("{", pos + 1)
-    return {"say": text.strip()[:SAY_LEN], "calls": [], "cannot": False}
+    return {"say": text.strip()[:SAY_LEN], "calls": [], "cannot": False, "raw": True}
 
 
 # ---------- 提示词 ----------
@@ -171,8 +171,11 @@ _FORMAT = """只输出一个 JSON 对象，不要输出别的内容：
 {"say": "给使用者的话", "calls": [{"tool": "工具名", "args": {"参数名": "值"}}], "cannot": false}
 - 需要看数据：在 calls 里写要用的工具，一次最多 3 个，这时 say 可以留空。
 - 已经可以回答：calls 留空，在 say 里回答。
-- 使用者要的事你做不到：calls 留空，在 say 里如实说明，cannot 写 true。"""
+- 使用者要的事你做不到：calls 留空，在 say 里如实说明，cannot 写 true。
+- 用工具只有写在 calls 里这一种办法，不要写别的调用工具的记号。"""
 _FORMAT_WRITE = "\n- 要动手：在 calls 里写会改东西的工具。它不会立刻执行，页面上会出一张卡片等使用者点。"
+
+_TOOL_MARKUP = re.compile(r"</?(?:invoke|function_calls|tool_use|tool_call)\b")       # 模型自带的调用工具的记号
 
 _KIND_NAMES = {"text": "文字", "int": "整数", "project": "登记过的项目名", "value": "是否、数字或文字",
                "any": "是否、数字、文字、清单或键值表"}
@@ -400,8 +403,10 @@ def _run_calls(rec, turn, calls, budget):
 
 
 def _env(rec, card=None):
+    # pending：这次对话里出了还没点的卡片。接着改的时候，工具要看得到上一张卡片上写的是什么
     return {"project": rec.get("project") or "", "max_items": conf.get("chat.max_items"), "chat": rec.get("id") or "",
-            "extra": dict((card or {}).get("extra") or {})}
+            "extra": dict((card or {}).get("extra") or {}),
+            "pending": [{"tool": c["tool"], "args": c["args"]} for c in _all_cards(rec) if c.get("state") == "pending"]}
 
 
 def _all_cards(rec):
@@ -450,10 +455,12 @@ def _answer(rec, turn, deps):
         turn["kind"], turn["say"] = "error", "模型还没有接上，这句话没有处理。"
         return
     rounds, budget, limit = conf.get("chat.max_rounds"), conf.get("chat.max_calls_per_turn"), conf.get("chat.cost_limit")
+    redo = ""
     for i in range(rounds):
         last = i == rounds - 1
         spent = len(turn["calls"]) >= budget
         extra = "## 注意\n这一句不能再用工具了，请直接回答。" if (last or spent) and turn["calls"] else ""
+        extra, redo = "\n\n".join(x for x in (extra, redo) if x), ""
         try:
             got = model(build_prompt(rec, turn, extra))
             if not isinstance(got, (tuple, list)) or len(got) < 2:
@@ -472,6 +479,13 @@ def _answer(rec, turn, deps):
             turn["kind"], turn["say"] = "error", "模型没有答上来：" + str(text or "原因不明")[:300]
             return
         p = parse(text)
+        if p.get("raw") and _TOOL_MARKUP.search(str(text or "")):
+            # 没有写成要求的 JSON，写成了别的调用工具的记号：不当成回话给使用者看。提醒一次再问；到最后一次还这样就如实说
+            if last:
+                turn["kind"], turn["say"] = "error", "模型的回话格式不对，这句话没有处理。再问一次试试。"
+                return
+            redo = "## 注意\n你上一次的输出不是要求的 JSON 对象，没有被采纳。只输出一个 JSON 对象；要用工具就写在 calls 里，不要写别的记号。"
+            continue
         turn["say"], turn["cannot"] = p["say"], p["cannot"]
         if not p["calls"]:
             return
