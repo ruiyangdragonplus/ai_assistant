@@ -196,7 +196,7 @@ def _conf_list(a, env):
             continue
         items.append({"key": d["key"], "label": _t(d["label"]), "help": _t(d["help"], BRIEF_LEN), "value": _show(d["value"]),
                       "default": _show(d["default"]), "from": d["source_name"], "scope": conf.SOURCE_NAMES.get(d["scope"], d["scope"])})
-    return {"items": items}
+    return {"items": items, "note": "这些设置在面板的「档案」页里改" if items else ""}
 
 
 def _op_list(a, env):

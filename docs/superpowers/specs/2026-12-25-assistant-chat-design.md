@@ -168,6 +168,7 @@
 | `chat.max_calls_per_turn` | 个人 | 6 | 使用者说一句话，助手最多连着用几次只读工具 |
 | `chat.history_turns` | 个人 | 12 | 交给模型的历史最多带最近几轮 |
 | `chat.max_items` | 个人 | 20 | 一个工具一次最多返回多少条 |
+| `chat.model_timeout` | 个人 | 120 | 等模型回话最多等多少秒 |
 | `chat.quick_extra` | 个人 | 4 | 一句话里除了标准操作的叫法以外，剩下的字不超过这个数，才不调模型、直接认作那个标准操作 |
 | `chat.max_cards_per_turn` | 个人 | 3 | 使用者说一句话，最多出几张待确认的卡片 |
 | `chat.cost_limit` | 个人 | 1.0 | 一次对话的花费上限，到了就停下来告诉使用者。单位同公用入口返回的花费 |
@@ -470,7 +471,7 @@
 |---|---|---|---|---|
 | `chat.enabled` | 个人 | 否 | `chat.py` | 第一版 |
 | `chat.max_rounds`、`chat.max_calls_per_turn`、`chat.cost_limit`、`chat.max_turns` | 个人 | 3、6、1.0、40 | `chat.py` | 第一版 |
-| `chat.history_turns`、`chat.max_items`、`chat.quick_extra` | 个人 | 12、20、4 | `chat.py` | 第一版 |
+| `chat.history_turns`、`chat.max_items`、`chat.quick_extra`、`chat.model_timeout` | 个人 | 12、20、4、120 | `chat.py` | 第一版 |
 | `chat.write_tools` | 个人 | 否 | `chat.py` | 第二版 |
 | `chat.max_cards_per_turn` | 个人 | 3 | `chat.py` | 第二版 |
 | `connect.enabled` | 个人 | 否 | `connect.py` | 第三版 |

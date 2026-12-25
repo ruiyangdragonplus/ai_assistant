@@ -136,6 +136,19 @@ class TestPrompt(Base):
         self.assertIn("（用过的工具：看任务）", third)
         self.assertNotIn("合成任务", third)                                             # 更早的工具结果不再带
 
+    def test_result_without_items_says_what_happened(self):
+        m = FakeModel(reply("", [{"tool": "note_feedback", "args": {"text": "字太小"}},
+                                 {"tool": "task_list", "args": {"state": "ended"}}]), reply("好"))
+        self.say(m, "记一下：字太小")
+        self.assertIn("已经执行：记下了。", m.prompts[1])            # 只有一句说明的结果：说清楚做了什么
+        self.assertIn("的结果：没有条目。", m.prompts[1])
+
+    def test_rules_about_plain_text_and_not_repeating(self):
+        m = FakeModel(reply("好"))
+        self.say(m)
+        for words in ("不要用星号、井号、反引号", "只有使用者要你动手的时候才提", "不要加「结论：」"):
+            self.assertIn(words, m.prompts[0])
+
     def test_writing_tools_are_not_offered(self):
         chattools.register("t_write", "会改东西的", "不该出现", [], lambda a, env: {}, writes=True)
         m = FakeModel(reply("好"))
@@ -425,3 +438,76 @@ class TestApi(Base):
 
     def test_feature_is_listed(self):
         self.assertIn("chat", extend.FEATURES)
+
+
+class TestRealModelWiring(Base):
+    """真实的模型经扩展点上的 ask_model 来。测试里它是假的函数：这里只验接线，不调真实的模型。"""
+
+    def setUp(self):
+        super().setUp()
+        self.asked = []
+
+    def bind(self, answer):
+        def ask(prompt, **kw):
+            self.asked.append((prompt, kw))
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        extend.bind(ask_model=ask)
+
+    def test_bound_model_is_used_when_nothing_is_injected(self):
+        self.bind((True, reply("接上了"), 0.02))
+        rec, err = chat.turn("", "在吗", P)
+        t = rec["turns"][0]
+        self.assertEqual((err, t["kind"], t["say"], t["cost"]), ("", "chat", "接上了", 0.02))
+        self.assertEqual(len(self.asked), 1)
+        self.assertIn("## 使用者这一句\n在吗", self.asked[0][0])
+
+    def test_timeout_comes_from_config(self):
+        self.bind((True, reply("好"), 0))
+        chat.turn("", "在吗", P)
+        self.assertEqual(self.asked[0][1], {"timeout": 120})
+        conf.put("personal", "chat.model_timeout", 45)
+        chat.turn("", "在吗", P)
+        self.assertEqual(self.asked[1][1], {"timeout": 45})
+
+    def test_injected_model_wins(self):
+        self.bind((True, reply("不该用到"), 0))
+        m = FakeModel(reply("用的是注入的"))
+        rec, _ = self.say(m, "在吗")
+        self.assertEqual((rec["turns"][0]["say"], self.asked), ("用的是注入的", []))
+
+    def test_failure_from_the_real_entry_is_reported(self):
+        self.bind((False, "没有检测到命令行工具", None))                  # 失败时花费是空的
+        rec, _ = chat.turn("", "在吗", P)
+        t = rec["turns"][0]
+        self.assertEqual((t["kind"], t["cost"], rec["state"]), ("error", 0.0, "idle"))
+        self.assertIn("没有检测到命令行工具", t["say"])
+
+    def test_bad_return_or_exception_does_not_escape(self):
+        for answer in (None, "不是三元组", RuntimeError("炸了")):
+            extend.unbind("ask_model")
+            self.bind(answer)
+            rec, _ = chat.turn("", "在吗", P)
+            self.assertEqual((rec["turns"][0]["kind"], rec["state"]), ("error", "idle"), repr(answer))
+
+    def test_ready_flag_follows_the_binding(self):
+        self.assertFalse(chat.model_ready())
+        self.assertFalse(extend.call("GET", "/api/x/chat/list")[1]["model_ready"])
+        self.bind((True, reply("好"), 0))
+        self.assertTrue(chat.model_ready())
+        self.assertTrue(extend.call("GET", "/api/x/chat/list")[1]["model_ready"])
+
+    def test_off_switch_still_blocks_the_real_model(self):
+        self.bind((True, reply("不该被调到"), 0))
+        conf.reset("personal", "chat.enabled")
+        self.assertEqual(chat.turn("", "在吗", P), (None, chat.OFF_MSG))
+        self.assertEqual(self.asked, [])
+
+    def test_server_hands_over_a_model_without_tools(self):
+        with open(os.path.join(extend.HERE, "server.py"), encoding="utf-8") as f:
+            src = f.read()
+        start = src.index("ask_model=")
+        piece = src[start:src.index("\n\n", start)]
+        self.assertIn("agent.call_claude(", piece)
+        self.assertIn("tools=False", piece)                              # 对话里的模型自己不带任何工具

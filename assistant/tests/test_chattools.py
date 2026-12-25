@@ -144,6 +144,8 @@ class TestConfOpsFeedback(Base):
             a = rows["t.chat.alpha"]
             self.assertEqual((a["label"], a["value"], a["default"], a["from"]), ("合成设置甲", "5", "3", "个人"))
             self.assertEqual(rows["t.chat.beta"]["value"], '{"k": [1, 2]}')
+            self.assertIn("档案", r["note"])                       # 告诉模型这些设置在哪个页面改
+            self.assertEqual(chattools.call("conf_list", {"q": "肯定没有这个词"})["note"], "")
             self.assertEqual([i["key"] for i in chattools.call("conf_list", {"q": "暗号"}, {"max_items": 100})["items"]],
                              ["t.chat.alpha"])
         finally:

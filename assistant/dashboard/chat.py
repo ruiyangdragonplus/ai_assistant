@@ -3,7 +3,8 @@
 - 模型不带工具：它只能在回话里请求 chattools 里登记的工具，由后台执行，结果再交回给它。
 - 工具的结果里有别人写的文字，一律包成资料块；使用者自己说的话是指令，不进资料块。
 - 对话的状态存在数据目录 chats/<编号>.json，每一轮把需要的内容重新交给模型，不依赖模型一侧的会话。
-- 模型调用经注入的函数 deps["model"](提示词) -> (成不成, 文本, 花费)。DEPS 默认是空的：没有接上模型时如实说没有接上。
+- 模型调用经一个函数：给提示词，返回 (成不成, 文本, 花费)。测试注入假的；平时用后台交到扩展点上的 ask_model
+  （公用的模型入口，不带工具）。两个都没有时如实说没有接上。
 - 默认关。关着时所有接口返回「对话没有开启」，不调模型。
 - 这一版不动手：没有会改东西的工具，也不在对话里执行标准操作。
 """
@@ -48,8 +49,26 @@ conf.define("chat.max_items", 20, scope="personal", check=_between(5, 100), labe
 conf.define("chat.quick_extra", 4, scope="personal", check=_between(0, 20), label="对话：多短的一句话直接当成标准操作",
             help="一句话里除了标准操作的叫法以外，剩下的字不超过这个数，就不调模型，直接认作那个标准操作。")
 
-DEPS = {}       # 第二段接真实的模型时往这里放 model；现在是空的，所以默认是「没有接上」
+conf.define("chat.model_timeout", 120, scope="personal", check=_between(20, 600), label="对话：等模型回话最多等多少秒")
+
+DEPS = {}       # 测试往这里放假的 model。空着时用后台交到扩展点上的 ask_model；那个也没有，就是「没有接上」
 _mu = threading.RLock()
+
+
+def _ask(prompt):
+    """真实的模型：后台交到扩展点上的公用入口，不带工具。返回 (成不成, 文本, 花费)。"""
+    return extend.CTX.ask_model(prompt, timeout=conf.get("chat.model_timeout"))
+
+
+def _model(deps):
+    m = (deps or {}).get("model")
+    if callable(m):
+        return m
+    return _ask if extend.CTX.has("ask_model") else None
+
+
+def model_ready():
+    return _model(DEPS) is not None
 
 
 def enabled():
@@ -95,8 +114,9 @@ _ROLE = """你是使用者的工作助手，在面板的对话里回答使用者
 规则：
 - 你看不到面板，只能通过下面列出的工具看数据。需要数据时先请求工具，拿到结果再回答。
 - 现在你只能看，不能动手：不能派活、不能处理任务、不能改设置、不能发消息、不能执行标准操作。使用者要你动手时，如实说现在在对话里做不到，并把 cannot 写成 true。
+- 只有使用者要你动手的时候才提「做不到」；使用者只是问情况时，回答完就结束，不用再提醒你不能动手。
 - 只说工具结果里有的事。结果里没有的，说不知道，不要编。
-- 用简短的中文回答，先说结论。"""
+- 用简短的中文回答，第一句就直接回答问题，不要加「结论：」这类开头。页面按纯文字显示：不要用星号、井号、反引号这类排版记号；可以分行，可以用「1. 2. 3.」编号。"""
 
 _FORMAT = """只输出一个 JSON 对象，不要输出别的内容：
 {"say": "给使用者的话", "calls": [{"tool": "工具名", "args": {"参数名": "值"}}], "cannot": false}
@@ -127,7 +147,9 @@ def _result_text(c):
     lines = "\n".join(json.dumps(i, ensure_ascii=False, sort_keys=True) for i in c.get("items") or [])
     block = material.wrap("面板数据", lines)
     note = f"（{c['note']}）" if c.get("note") else ""
-    return f"{head}的结果{note}：\n{block}" if block else f"{head}的结果{note}：没有条目。"
+    if block:
+        return f"{head}的结果{note}：\n{block}"
+    return f"{head}已经执行：{c['note']}。" if c.get("note") else f"{head}的结果：没有条目。"
 
 
 def build_prompt(rec, turn, extra=""):
@@ -273,8 +295,8 @@ def _run_calls(turn, calls, budget):
 
 
 def _answer(rec, turn, deps):
-    model = (deps or {}).get("model")
-    if not callable(model):
+    model = _model(deps)
+    if model is None:
         turn["kind"], turn["say"] = "error", "模型还没有接上，这句话没有处理。"
         return
     rounds, budget, limit = conf.get("chat.max_rounds"), conf.get("chat.max_calls_per_turn"), conf.get("chat.cost_limit")
@@ -284,6 +306,8 @@ def _answer(rec, turn, deps):
         extra = "## 注意\n这一句不能再用工具了，请直接回答。" if (last or spent) and turn["calls"] else ""
         try:
             got = model(build_prompt(rec, turn, extra))
+            if not isinstance(got, (tuple, list)) or len(got) < 2:
+                raise TypeError("模型入口返回的不是 (成不成, 文本, 花费)")
             ok, text, cost = bool(got[0]), got[1], got[2] if len(got) > 2 else 0
         except Exception as ex:
             extend.note_error("chat:model", ex)
@@ -401,7 +425,7 @@ def api_list(query, body):
     if not enabled():
         return _off()
     return 200, {"ok": True, "enabled": True, "chats": list_all(), "projects": _projects(), "limits": limits(),
-                 "model_ready": callable(DEPS.get("model"))}
+                 "model_ready": model_ready()}
 
 
 @extend.route("GET", "/api/x/chat/tools")
