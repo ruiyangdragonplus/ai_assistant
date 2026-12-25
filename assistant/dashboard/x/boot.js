@@ -16,6 +16,7 @@
  *                                             做完以后调用 after(参数数组, 结果)。
  *   CSMX.onData(fn)                           面板每次刷新数据后调用 fn(数据)。
  *   CSMX.data() / CSMX.badges() / CSMX.show(id)   取面板当前数据 / 重算角标 / 切到某个扩展视图。
+ *   CSMX.project()                            顶栏现在选的项目；没选是空串。
  *
  * 不是面板页面（找不到导航或视图容器）时只提供 api、esc、el，别的什么都不做。
  */
@@ -31,7 +32,8 @@
     "patrol.js",
     "command.js",
     "handback.js",
-    "ladder.js"
+    "ladder.js",
+    "chat.js"
   ];
   var STYLE = "x.css";
   var BASE = "/x/";
@@ -254,6 +256,14 @@
     return null;
   }
 
+  // 顶栏选中的项目同样是页面脚本顶层的 let；没选、取不到都是空串
+  function pageProject() {
+    try {
+      if (typeof PROJ_FILTER === "string") return PROJ_FILTER;
+    } catch (e) { /* 取不到就当没选 */ }
+    return "";
+  }
+
   var listeners = [];
 
   function onData(fn) {
@@ -426,6 +436,7 @@
   X.wrap = wrap;
   X.onData = onData;
   X.data = pageData;
+  X.project = pageProject;
   X.badges = badges;
   X.show = show;
 

@@ -2506,7 +2506,10 @@ def prepare_task_media(t):
 extend.bind(snapshot=lambda: snapshot(), my_projects=lambda: my_projects(), all_projects=lambda: all_projects(),
             me_name=lambda: me_name(), me_jira=lambda: me_jira(), repos_of=lambda p: repos_of(p),
             jira_token=lambda: jira_token(), jira_base=lambda: CFG.get("jira_base") or "",
-            notify=lambda *a, **k: agent.notify(*a, **k), auto_api=lambda action, body: auto_api(action, body))
+            notify=lambda *a, **k: agent.notify(*a, **k), auto_api=lambda action, body: auto_api(action, body),
+            auto_payload=lambda: autorun.payload(), promises_payload=lambda direction="out": promises.payload(direction),
+            reopen_payload=lambda: reopen.payload(), desk_payload=lambda: deskwork.payload(),
+            mine=lambda: ownership(snapshot()))
 
 
 def main():
