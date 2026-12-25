@@ -506,7 +506,8 @@ def _todo_list(a, env):
 
 _PROJECT = {"name": "project", "kind": "project", "label": "项目"}
 
-register("todo_list", "看待办", "列出现在还没处理的事：待拍板的、要我处理的需求、我名下的工单。", [
+register("todo_list", "看待办", "列出现在还没处理的事：待拍板的（已经包含待确认开工、待审核、出错的任务，被打回的，"
+         "快到期的承诺和超时的等待）、要我处理的需求、我名下的工单。问「有什么要处理的」只用它就够了。", [
     _PROJECT, {"name": "kind", "kind": "choice", "label": "类别", "choices": ["decide", "req", "jira"]}], _todo_list)
 register("task_list", "看任务", "列出助手的任务。state：active 进行中，review 待审核，error 出错，ended 已结束。", [
     _PROJECT, {"name": "state", "kind": "choice", "label": "状态", "choices": sorted(TASK_GROUPS)}], _task_list)

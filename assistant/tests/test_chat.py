@@ -146,7 +146,7 @@ class TestPrompt(Base):
     def test_rules_about_plain_text_and_not_repeating(self):
         m = FakeModel(reply("好"))
         self.say(m)
-        for words in ("不要用星号、井号、反引号", "只有使用者要你动手的时候才提", "不要加「结论：」"):
+        for words in ("不要用星号、井号、反引号", "只有使用者要你动手的时候才提", "不要加「结论：」", "不要顺手多查"):
             self.assertIn(words, m.prompts[0])
 
     def test_writing_tools_are_not_offered(self):
@@ -612,7 +612,7 @@ class TestCardsInTurn(CardBase):
         self.assertLess(p.index("### 只读的工具"), p.index("### 会改东西的工具"))
         self.assertGreater(p.index("t_send（合成派活）"), p.index("### 会改东西的工具"))
         self.assertLess(p.index("task_list（看任务）"), p.index("### 会改东西的工具"))
-        for words in ("你不能替使用者确认", "不算确认", "不许自己编"):
+        for words in ("你不能替使用者确认", "不算确认", "不许自己编", "不用每句话都提醒"):
             self.assertIn(words, p)
         self.assertNotIn("现在你只能看，不能动手", p)
 

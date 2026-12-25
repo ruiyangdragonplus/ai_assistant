@@ -446,7 +446,8 @@ def _reply_draft(a, env):
 
 _ID = {"name": "id", "kind": "text", "label": "编号", "required": True, "max": 80}
 
-register("conf_set", "改设置", "改一项助手的设置。key 用「看设置」结果里的名字；value 是新值。scope 不填是个人层。", [
+register("conf_set", "改设置", "改一项助手的设置。key 用「看设置」结果里的名字；value 是新值。scope 不填是个人层。"
+         "名字以 chat. 开头的设置（对话自己的）在这里改不了：不要请求，直接告诉使用者到档案页改。", [
     {"name": "key", "kind": "text", "label": "设置的名字", "required": True, "max": 80},
     {"name": "value", "kind": "value", "label": "新的值", "required": True},
     {"name": "scope", "kind": "choice", "label": "改在哪一层", "choices": sorted(SCOPE_NAMES)}, _PROJECT],
