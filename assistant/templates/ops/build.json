@@ -1,0 +1,14 @@
+{
+  "name": "触发构建",
+  "aliases": ["打包", "打个包", "出个包", "出包"],
+  "summary": "按项目档案里登记的参数触发一次构建，并等它结束",
+  "params": [
+    {"name": "job", "label": "构建任务", "from": "project:jenkins.jobs"}
+  ],
+  "steps": [
+    {"run": "jenkins_build", "with": {"job": "{job}"}, "label": "触发「{job}」"},
+    {"run": "jenkins_wait", "with": {"job": "{job}", "timeout_min": 90}, "label": "等「{job}」结束"}
+  ],
+  "level": "confirm",
+  "projects": ["*"]
+}

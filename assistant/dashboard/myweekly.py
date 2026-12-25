@@ -17,6 +17,7 @@ from datetime import datetime, timedelta
 import re
 import agent
 import identity
+import material
 import platform_compat
 import weekly
 
@@ -141,7 +142,8 @@ def build_prompt(week, me, src, prev_label, prev, projects=None):
 {commit_txt or '（无）'}
 
 === 本周经手的 Jira ===
-{chr(10).join('- ' + j for j in src['jira']) or '（无）'}
+{material.wrap("工单字段", chr(10).join('- ' + j for j in src['jira'])) or '（无）'}
+{material.brief()}
 
 === 本周我触发的构建（任务：次数） ===
 {chr(10).join(f'- {k}: {v}' for k, v in src['builds'].items()) or '（无）'}

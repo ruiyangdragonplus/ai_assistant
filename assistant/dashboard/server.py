@@ -23,11 +23,13 @@ from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import agent
+import material
 import refine
 import learning
 import weekly
 import myweekly
 import reply
+import replypolicy
 import autorun
 import rules
 import cardapprove
@@ -44,6 +46,9 @@ import identity
 import discovery
 import repo_policy
 import jenkins
+import archive
+import attribution
+import extend
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -186,7 +191,7 @@ def projects_in(text):
 
 def msg_project(chat, content="", mid=None):
     """消息归属项目：先看正文和图片识别结果（玩家反馈卡片标题里的包名等）；都没有时才看群名，
-    且群名里只出现一个项目才算（「MX5&mx11&colorbean1玩家反馈群」这种多项目群不能按群名定）"""
+    且群名里只出现一个项目才算（「甲&乙&丙玩家反馈群」这种多项目群不能按群名定）"""
     hit = projects_in((content or "") + "\n" + (refine.img_desc.get(mid, "") if mid else ""))
     if hit:
         return hit[0]
@@ -245,7 +250,7 @@ def parse_build(chat, sender, text, when):
         return None
     st = STATUS_RE.search(text)
     status = norm_status((st.group(1) or st.group(2)) if st else "")
-    path = re.split(r"\s*»\s*", m.group(1))      # 任务可能在子文件夹里（food_flow1 » ios_check » X），任务名取最后一段
+    path = re.split(r"\s*»\s*", m.group(1))      # 任务可能在子文件夹里（文件夹 » 子文件夹 » 任务名），任务名取最后一段
     b = {"folder": path[0], "job": path[-1], "path": "/".join(path), "url": m.group(2) or "", "status": status, "time": when,
          "chat": chat, "sender": sender, "number": ""}
     n = NUM_RE.search(text)
@@ -600,7 +605,7 @@ def jira_keys():
     return _jira_keys["ok"]
 
 
-JIRA_CLOSED_STATUSES = {"已关闭", "closed", "done", "完成"}
+JIRA_CLOSED_STATUSES = archive.LazySet("jira.status.closed")      # 团队层的配置，初值在团队模板里
 
 
 def enrich_jira_items(items):
@@ -673,8 +678,9 @@ def jira_loop():
         try:
             asked = time.time()
             mine, mine_total = jira_search("assignee = currentUser() AND resolution = Unresolved ORDER BY priority DESC, updated DESC")
-            qa, qa_total = jira_search('assignee was currentUser() AND assignee != currentUser() AND status in ("QA Review", "已解决") '
-                                       "AND updated >= -30d ORDER BY updated DESC")
+            qa, qa_total = jira_search("assignee was currentUser() AND assignee != currentUser() AND "
+                                       + archive.jql_in("status", "jira.status.handed_to_qa")
+                                       + " AND updated >= -30d ORDER BY updated DESC")
             fresh, fresh_total = jira_search(f'project in ({",".join(keys)}) AND created >= -3d ORDER BY created DESC', n=40) \
                 if keys else ([], 0)
             mine, mine_total = drop_resolved_here(*drop_done_mine(mine, mine_total), asked)
@@ -1037,6 +1043,9 @@ class Handler(BaseHTTPRequestHandler):
         if not self._origin_ok():
             return
         path_only = urllib.parse.urlparse(self.path).path
+        if extend.handles(path_only):       # 新功能的接口和前端脚本都从扩展点走
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            return extend.dispatch(self, "GET", path_only, {k: v[0] for k, v in qs.items()}, {})
         if path_only == "/api/env/status":
             prof = identity.load_profile(PROFILE)
             return self.send(200, json.dumps({
@@ -1237,6 +1246,7 @@ class Handler(BaseHTTPRequestHandler):
                 rp["items"] = [x for x in (rp.get("items") or []) if keep_strict(x.get("project"))]
                 payload["reopens"] = rp
                 payload["mine"] = ownership(data)
+                payload["unassigned"] = attribution.payload(data.get("requirements"), mp_set)
                 payload["ai_status"] = refine.snapshot()[1]
                 payload["hidden_projects"] = load_json(STATE, {}).get("hidden_projects", [])
                 payload["my_projects"] = mp
@@ -1263,6 +1273,12 @@ class Handler(BaseHTTPRequestHandler):
         path_only = urllib.parse.urlparse(self.path).path
         if path_only.startswith("/api/projects/"):
             target_name = urllib.parse.unquote(path_only[len("/api/projects/"):]).strip()
+            if "jira" in body:      # 工单键改了就当场向 Jira 核对，查不到的不保存（以前是存下来、之后静默跳过）
+                new_key = str(body.get("jira") or "").strip()
+                old_key = next((p.get("jira") or "" for p in CFG.get("projects") or [] if p.get("name") == target_name), "")
+                bad = archive.jira_key_problem(new_key) if new_key != old_key else ""
+                if bad:
+                    return self.send(400, json.dumps({"ok": False, "msg": bad}, ensure_ascii=False))
             with cfg_lock:
                 projs = CFG.setdefault("projects", [])
                 idx = next((i for i, p in enumerate(projs) if p.get("name") == target_name), -1)
@@ -1308,6 +1324,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         body = self._read_json_body()
         path_only = urllib.parse.urlparse(self.path).path
+        if extend.handles(path_only):
+            return extend.dispatch(self, "POST", path_only, {}, body if isinstance(body, dict) else {})
         if path_only == "/api/learning":
             act = body.get("action")
             if act in ("disable_rule", "enable_rule"):
@@ -1371,6 +1389,9 @@ class Handler(BaseHTTPRequestHandler):
             projs = CFG.setdefault("projects", [])
             if any(p.get("name", "").lower() == name.lower() for p in projs):
                 return self.send(409, json.dumps({"ok": False, "msg": "项目名称已存在"}, ensure_ascii=False))
+            bad = archive.jira_key_problem(body.get("jira"))
+            if bad:
+                return self.send(400, json.dumps({"ok": False, "msg": bad}, ensure_ascii=False))
             repos = [repo_policy.normalize_repo(r) for r in (body.get("repos") or []) if r]
             aliases = [str(a).strip() for a in (body.get("aliases") or [name.lower()]) if str(a).strip()]
             projs.append({
@@ -1583,7 +1604,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/minutes/act":
             ok, msg = extras.act_minute_item(body.get("id") or "", body.get("status") or "done")
             return self.send(200 if ok else 400, json.dumps({"ok": ok, "msg": msg}, ensure_ascii=False))
-        if self.path == "/api/device_qa/run":
+        if self.path == "/api/smoke/run":
             proj = body.get("project") or (my_projects()[0] if my_projects() else "")
             entry = extras.record_device_run(proj, repo_path_of(proj), body.get("note") or "手动发起冒烟")
             return self.send(200, json.dumps({"ok": True, "entry": entry}, ensure_ascii=False))
@@ -1612,6 +1633,7 @@ def _save_feedback_images(tid, images):
 
 def send_nudge(it, text, key):
     """引用原消息催办；群里 @ 对方。返回 (ok, 回执状态, 详情)。回执 unknown 不重发"""
+    text = replypolicy.mark(text)      # 催办也是经助手发给别人的消息，同样带标识
     args = ["chat", "+messages-reply", "--message-id", it["mid"], "--content", text, "--wait-delivery",
             "--idempotency-key", key, "-f", "json"]
     odid = it.get("who_odid") or promises.odid_of(it["to"], it.get("conv"))
@@ -2218,7 +2240,7 @@ def req_ctx(root, items):
     msgs, _ = req_discussion(items)
     if msgs:
         prompt += ("\n\n群里围绕这个需求的完整讨论（按时间顺序，含没被判成需求的消息；以最后的结论为准，"
-                   "前面被否定的方案不要做）：\n" + transcript_text(msgs))
+                   "前面被否定的方案不要做）：\n" + material.wrap("群聊讨论", transcript_text(msgs)))
     a = lead.get("ai") or {}
     a = {**a, **(a.get("merged") or {})}
     ids = [lead["message_id"]] + [i["message_id"] for i in items if i is not lead]
@@ -2230,15 +2252,17 @@ def jira_ctx(key, items):
     i = items[0]
     project = i.get("mapped_project") or ""
     cwd = repo_path_of(project)
+    fields = material.wrap("工单字段", f"标题：{i.get('summary') or ''}\n提单人：{i.get('reporter') or ''}")
     prompt = f"""请处理这个 Jira 工单：{i.get('url')}
 
 我是{me_name()}。请先拉取工单详情和附图，
 判断信息是否充分；充分就在当前代码目录里定位并修复，不充分就在 questions 里列出需要提单人补充的信息。
 
-工单：{i.get('key')}  {i.get('summary') or ''}
+工单：{i.get('key')}
 状态 / 优先级：{i.get('status') or ''} / {i.get('priority') or ''}
-提单人：{i.get('reporter') or ''}    更新：{i.get('updated') or ''}
+更新：{i.get('updated') or ''}
 项目：{project or '未识别'}
+{fields}
 """
     return {"title": f"{key} {i.get('summary') or ''}", "project": project, "repo": cwd, "context": prompt,
             "meta": {"url": i.get("url"), "reporter": i.get("reporter")}}
@@ -2443,6 +2467,13 @@ def prepare_task_media(t):
     return media.download_for_messages(reqs, max_items=4)
 
 
+# 新功能从扩展点取后台的函数，不直接 import 本文件；只交函数，没有副作用
+extend.bind(snapshot=lambda: snapshot(), my_projects=lambda: my_projects(), all_projects=lambda: all_projects(),
+            me_name=lambda: me_name(), me_jira=lambda: me_jira(), repos_of=lambda p: repos_of(p),
+            jira_token=lambda: jira_token(), jira_base=lambda: CFG.get("jira_base") or "",
+            notify=lambda *a, **k: agent.notify(*a, **k), auto_api=lambda action, body: auto_api(action, body))
+
+
 def main():
     agent.load_runs()
     for fn in (messages_loop, jira_loop, repos_loop, releases_loop, dws_loop):
@@ -2475,6 +2506,7 @@ def main():
     promises.init(me_name=me_name, recent_messages=recent_messages, chat_transcript=chat_transcript,
                   ledger=autorun.ledger, send_card=cardapprove.send_promise,
                   send_wait_card=cardapprove.send_wait_card, send_nudge=send_nudge)
+    extend.start()
     port = int(os.environ.get("CSM_ASSISTANT_PORT") or CFG.get("port") or 8787)
     try:
         os.makedirs(os.path.join(DATA_DIR, "logs"), exist_ok=True)

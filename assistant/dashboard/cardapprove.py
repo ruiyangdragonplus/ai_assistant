@@ -15,6 +15,7 @@ import uuid
 
 import agent
 import autorun
+import material
 import promises
 import platform_compat
 
@@ -274,7 +275,7 @@ def send_start_card(t):
     ev = lambda op: {"event": {"name": op, "context": {"stid": t["id"], "nonce": nonce, "op": op, "text": {"path": "/form/text"}}}}
     bcomps, specs = button_block([[("s_go", "确认开工", ev("s_go")), ("s_no", "不做", ev("s_no"))]])
     cat = autorun.CATS.get(autorun.cat_of(t), t["source"])
-    ctx = re.sub(r"\n{2,}", "\n", t.get("context") or "").strip()
+    ctx = re.sub(r"\n{2,}", "\n", material.plain(t.get("context") or "")).strip()
     rc = (t.get("meta") or {}).get("reopen") or {}
     detail = (f'{rc.get("who")} {str(rc.get("at") or "")[5:16]} 打回：' + ((rc.get("comments") or [{}])[-1].get("body") or "（没写意见）")[:150]
               if rc else ctx[:260])

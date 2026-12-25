@@ -17,9 +17,12 @@ import time
 from datetime import datetime, timedelta
 
 import agent
+import material
 import media
 import learning
 import workprofile
+import archive
+import attribution
 import platform_compat
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -165,7 +168,8 @@ def is_jira_notification(e):
         return True
     chat = str(e.get("chat") or "")
     sender = str(e.get("sender") or "")
-    if ("工作通知" in chat or "工具人小龙" in sender) and JIRA_BROWSE_RE.search(text):
+    if (any(k in chat for k in archive.notice_chats()) or any(k in sender for k in archive.notice_senders())) \
+            and JIRA_BROWSE_RE.search(text):
         return True
     return False
 
@@ -359,7 +363,8 @@ def describe_images(batch):
             continue        # 下载失败不写缓存，下轮再试（media 自带失败冷却）
         ok, text, _, _ = agent.call_claude(
             "用 Read 工具看下面这些图片，然后只输出一到两句中文描述，不要别的话：画面属于哪个游戏/项目"
-            "（照抄图里出现的游戏名、包名、项目代号，如「玩家反馈 · merge_match」），是什么界面，图里的关键文字和数字（玩家 ID 等）。\n"
+            "（照抄图里出现的游戏名、包名、项目代号，如「玩家反馈 · 某个游戏的代号」），是什么界面，图里的关键文字和数字（玩家 ID 等）。\n"
+            + material.tool_note() + "\n"
             + "\n".join(paths), media.CACHE_DIR, tools=True, timeout=180, purpose="refine", lean=True)
         if ok and text.strip():
             img_desc[mid] = text.strip()[:400]
@@ -403,16 +408,16 @@ def build_prompt(batch, context, open_reqs=None, profile=None):
     for e in batch:
         ctx = "\n".join(f"    [{c.get('create_time', '')[11:16]}] {c.get('sender') or ''}：{clean(c.get('content'), 160)}"
                         for c in context.get(e["message_id"], []))
+        has_img = e['message_id'] in img_desc
+        raw = (f"会话: {e.get('chat')}\n发送者: {e.get('sender')}\n同会话上文:\n{ctx or '    （无）'}\n消息原文:\n"
+               f"    {clean(e.get('content')).replace(chr(10), chr(10) + '    ')}"
+               + (f"\n图片内容（AI 识图）: {img_desc[e['message_id']]}" if has_img else ""))
         items.append(f"""- id: {e['message_id']}
-  会话: {e.get('chat')}（{'单聊' if e.get('kind') == 'all-direct' else '群聊'}）
-  发送者: {e.get('sender')}
+  会话类型: {'单聊' if e.get('kind') == 'all-direct' else '群聊'}
   时间: {e.get('create_time')}
   是否@我: {'是' if e.get('mentioned') else '否'}
-{hint_lines(e)}{reskin_hint(e, context.get(e['message_id']))}  同会话上文:
-{ctx or '    （无）'}
-  消息原文:
-    {clean(e.get('content')).replace(chr(10), chr(10) + '    ')}""" + (f"""
-  图片内容（AI 识图）: {img_desc[e['message_id']]}""" if e['message_id'] in img_desc else ""))
+{hint_lines(e)}{reskin_hint(e, context.get(e['message_id']))}  原文（会话、发送者、同会话上文、消息原文{'、图片内容' if has_img else ''}）:
+{material.wrap("群聊消息", raw)}""")
     return f"""判断下面每条钉钉消息是否是需要「{me}」本人处理/跟进/回复确认的工作，并提炼需求。
 
 {me}的工作画像：
@@ -420,15 +425,15 @@ def build_prompt(batch, context, open_reqs=None, profile=None):
 
 判定：
 - 先看消息属于哪个项目、要哪个工种做，再对照画像；「模块线索」显示这块代码主要是谁写的，「相似先例」是{me}确认过的同类判定，两者优先参考。在{me}负责的项目里、属于{me}工种的判 true，不论是否 @{me}（含机器人播报、玩家反馈）；策划/美术的事、点名别人做的、画像外的项目判 false；拿不准判 false 并给低 confidence。
-- 是需求：要{me}做某事、改某处、出包/提审、修 bug、给东西、确认方案、评估工时，或决策直接落到{me}的工作上。
+{attribution.judge_hint(me)}- 是需求：要{me}做某事、改某处、出包/提审、修 bug、给东西、确认方案、评估工时，或决策直接落到{me}的工作上。
 - 不是需求：闲聊、纯通知、别人之间的对话、{me}自己发的、无需动作的信息同步、测试通过类反馈、无上下文的纯图片、泛泛提醒、只是抄送{me}。
 - 结合上文理解指代；同一件事的后续消息（含对「已有待处理需求」的补充、追问、范围调整）用 merge_into 指向最早那条 id。
-- 项目以消息正文和「图片内容」里出现的游戏名/包名为准（项目别名：{alias_lines()}）。群名里同时出现多个项目（如「MX5&mx11&colorbean1玩家反馈群」）时，群名不能用来定项目。
+- 项目以消息正文和「图片内容」里出现的游戏名/包名为准（项目别名：{alias_lines()}）。群名里同时出现多个项目（如「甲&乙&丙玩家反馈群」）时，群名不能用来定项目。
 - merge_into 到别的会话（另一个群/单聊）里的需求，必须有明确依据：引用了那条消息，或是同一个玩家 ID / 同一项目的同一个具体问题。只是措辞相近（如都提到「领不了」「任务」）不算；看不出内容的纯图片不要合并，项目也留空。
 
 只输出一个 JSON 数组，不要任何其他文字。每条消息一个对象：
 {{"id": "...", "is_req": true/false, "confidence": 0~1,
-  "title": "≤20 字的需求标题（动宾结构，如「RoomMatch2 去 SDK 重新提审美国」）",
+  "title": "≤20 字的需求标题（动宾结构，如「某项目去掉某个 SDK 后重新提审」）",
   "summary": "1~2 句说清要做什么、范围、约束",
   "todo": ["{me}需要做的具体动作，1~4 条"],
   "project": "项目名（不确定留空）",
@@ -441,6 +446,8 @@ is_req 为 false 时 title/summary/todo 可留空。
 
 已有的待处理需求（近 3 天，可作为 merge_into 目标）：
 {chr(10).join(f"- id: {r['id']} | {r['chat']} | {r['title']}" for r in (open_reqs or [])) or '（无）'}
+
+{material.brief()}
 
 消息列表：
 {chr(10).join(items)}
@@ -485,7 +492,8 @@ def consolidate_prompt(items):
   "priority": "高/中/低", "due": "截止时间（原文有才填）", "project": "项目名"}}
 
 消息：
-{msgs}
+{material.wrap("群聊消息", msgs)}
+{material.brief()}
 """
 
 
@@ -645,9 +653,11 @@ def loop():
                 for e in batch:
                     v = verdicts.get(e["message_id"])
                     proj = ((v or {}).get("project") or PROJECT_OF(e.get("chat") or "", e.get("content") or "") or "").lower()
-                    if mine and proj not in mine:      # 不是我的项目（或认不出项目）：和面板一样不展示，也不弹横幅
-                        notified.add(e["message_id"])
-                        continue
+                    if mine and proj not in mine:      # 不是我的项目（或认不出项目）
+                        if not attribution.keeps(e, v):    # 默认和面板一样不展示，也不弹横幅
+                            notified.add(e["message_id"])
+                            continue
+                        v = attribution.notify_view(v)     # 打开「未归属」后照常提醒，标题带前缀
                     if v and v.get("is_req") and e["message_id"] not in notified:
                         if v.get("merge_into"):
                             notify_update(e, v)

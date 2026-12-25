@@ -1,0 +1,181 @@
+/* 钉钉私人助手 · 扩展界面的样式
+ * 类名一律以 x- 开头，不和面板现有的样式冲突。
+ * 颜色、圆角、阴影只用面板已有的变量，深色 / 浅色皮肤自动跟随。 */
+
+/* ---------- 通用 ---------- */
+.x-good { color: var(--green); }
+.x-bad { color: var(--red); }
+.x-note { font-size: 11px; color: var(--ink-3); white-space: nowrap; }
+.x-note.x-bad { color: var(--red); white-space: normal; }
+.x-link { border: none; background: none; padding: 0; color: var(--accent); font-size: 11px; cursor: pointer; }
+.x-link:hover { text-decoration: underline; }
+.x-link:disabled { opacity: 0.45; cursor: not-allowed; text-decoration: none; }
+
+/* 页面自己的提示条用不了时的替身 */
+.x-toast {
+  position: fixed; right: 20px; bottom: 20px; z-index: 200;
+  padding: 9px 14px; border-radius: 8px;
+  background: var(--surface-2); border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow); font-size: 12.5px; max-width: 380px;
+}
+
+/* ---------- 成效页 ---------- */
+.x-stats-body { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+
+/* 标题行：第 N 周，上一周 / 下一周，重算 */
+.x-week { display: flex; align-items: center; justify-content: space-between; gap: 10px 14px; flex-wrap: wrap; padding: 10px 14px; }
+.x-week-nav { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
+.x-week-title { font-size: 15px; font-weight: 650; letter-spacing: -0.01em; white-space: nowrap; }
+.x-week-range { font-size: 12px; color: var(--ink-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.x-week-acts { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+/* 三个大数 */
+.x-big3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.x-big {
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 14px 16px; display: flex; flex-direction: column; gap: 6px; min-width: 0;
+}
+.x-big-lbl { font-size: 12px; font-weight: 600; color: var(--ink-2); }
+.x-big-val {
+  display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
+  font-size: 30px; font-weight: 650; line-height: 1.2; letter-spacing: -0.02em;
+  font-family: "IBM Plex Mono", "SF Mono", monospace; font-variant-numeric: tabular-nums;
+}
+.x-big-val.x-wordy { font-family: inherit; font-size: 22px; line-height: 1.64; letter-spacing: 0; }
+.x-big-val.x-none { font-family: inherit; font-size: 16px; font-weight: 500; line-height: 2.25; letter-spacing: 0; color: var(--ink-3); }
+.x-big-unit { font-family: inherit; font-size: 12px; font-weight: 500; letter-spacing: 0; color: var(--ink-3); }
+.x-big-sub { font-size: 11.5px; line-height: 1.55; color: var(--ink-2); word-break: break-word; }
+.x-big-sub.x-dim { color: var(--ink-3); }
+.x-delta { font-size: 11.5px; color: var(--ink-3); min-height: 17px; }
+
+/* 走势：折线拉伸到卡片宽度，线宽和数据点不跟着拉伸 */
+.x-trend { display: flex; flex-direction: column; gap: 2px; margin-top: auto; padding-top: 4px; }
+.x-spark { display: block; width: 100%; height: 46px; overflow: visible; }
+.x-spark-line {
+  fill: none; stroke: var(--accent); stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round;
+  vector-effect: non-scaling-stroke; opacity: 0.85;
+}
+.x-spark-dot { fill: none; stroke: var(--accent); stroke-width: 5; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.x-spark-dot.x-on { stroke-width: 8; }
+.x-spark-dot:hover { stroke-width: 9; }
+.x-spark-cap { display: flex; justify-content: space-between; gap: 8px; font-size: 10.5px; color: var(--ink-3); }
+.x-spark-none { margin-top: auto; padding-top: 4px; font-size: 11px; color: var(--ink-3); }
+
+/* 事故清单 */
+.x-inc { display: flex; flex-direction: column; border-top: 1px solid var(--border); margin-top: 4px; }
+.x-inc-row { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; padding: 6px 0; border-bottom: 1px solid var(--border); font-size: 11.5px; }
+.x-inc-row:last-child { border-bottom: none; padding-bottom: 0; }
+.x-inc-when { color: var(--ink-3); white-space: nowrap; font-size: 11px; }
+.x-inc-proj { color: var(--ink-2); font-weight: 550; word-break: break-word; }
+.x-inc-note { color: var(--ink); flex: 1 1 140px; min-width: 0; word-break: break-word; }
+
+/* 待分类：一行一件，右边是分类按钮 */
+.x-acts { display: flex; align-items: center; gap: 5px; flex: none; flex-wrap: wrap; justify-content: flex-end; max-width: 58%; }
+.x-item-id { word-break: break-all; }
+
+/* 明细：横向条形 */
+.x-bars { display: flex; flex-direction: column; gap: 8px; }
+.x-bar-row { display: grid; grid-template-columns: minmax(72px, 9em) minmax(0, 1fr) minmax(5.5em, auto); align-items: center; gap: 10px; font-size: 12px; }
+.x-bar-lbl { color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.x-bar-track { height: 8px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); overflow: hidden; }
+.x-bar-fill { height: 100%; border-radius: 999px; background: var(--accent); }
+.x-bar-fill.x-dim { background: var(--ink-3); }
+.x-bar-fill.x-warn { background: var(--red); }
+.x-bar-num { font-size: 11.5px; color: var(--ink-2); font-variant-numeric: tabular-nums; white-space: nowrap; text-align: right; }
+.x-foot { margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--border); font-size: 11.5px; line-height: 1.55; color: var(--ink-3); word-break: break-word; }
+
+/* 明细：几个小数字 */
+.x-facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.x-fact { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.x-fact-lbl { font-size: 11px; color: var(--ink-3); }
+.x-fact-val { font-size: 17px; font-weight: 650; line-height: 1.4; font-variant-numeric: tabular-nums; }
+.x-fact-val.x-none { font-size: 12.5px; font-weight: 400; line-height: 1.9; color: var(--ink-3); }
+.x-fact-sub { font-size: 11px; color: var(--ink-3); }
+
+/* 明细：前三名 */
+.x-top-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 8px 14px; border-bottom: 1px solid var(--border); font-size: 12px; }
+.x-top-row:last-child { border-bottom: none; }
+.x-top-name { min-width: 0; color: var(--ink); word-break: break-word; }
+.x-top-name .x-top-proj { color: var(--ink-3); }
+.x-top-num { flex: none; font-size: 11.5px; color: var(--ink-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+/* ---------- 设置（折叠） ---------- */
+details.x-fold > summary { border-top: none; justify-content: flex-start; gap: 0; user-select: none; }
+details.x-fold[open] > summary { border-bottom: 1px solid var(--border); }
+.x-fold-hint { margin-left: auto; padding-left: 12px; font-size: 11px; color: var(--ink-3); }
+.x-set { padding: 2px 14px 12px; }
+.x-set-title { padding: 14px 0 2px; font-size: 11.5px; font-weight: 650; color: var(--ink-2); letter-spacing: 0.01em; }
+.x-set-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 10px 0; border-bottom: 1px solid var(--border); }
+.x-set-row.x-last { border-bottom: none; }
+.x-set-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.x-set-lbl { font-size: 12.5px; font-weight: 550; word-break: break-word; }
+.x-set-help { font-size: 11.5px; line-height: 1.5; color: var(--ink-3); word-break: break-word; }
+.x-set-src { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 11px; color: var(--ink-3); }
+.x-set-err { font-size: 11.5px; line-height: 1.5; color: var(--red); word-break: break-word; }
+.x-set-ctl { flex: none; display: flex; align-items: center; gap: 8px; min-height: 28px; }
+.x-set-ctl .input, .x-set-ctl .select { width: 150px; height: 28px; padding: 0 9px; font-size: 12px; }
+.x-set-raw { max-width: 220px; font-size: 11px; color: var(--ink-2); word-break: break-all; }
+
+/* 开关 */
+.x-switch { position: relative; display: inline-block; width: 34px; height: 20px; flex: none; }
+.x-switch input { position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.x-switch-track {
+  position: absolute; inset: 0; border-radius: 999px;
+  background: var(--surface-2); border: 1px solid var(--border-strong);
+  transition: background .12s, border-color .12s;
+}
+.x-switch-track::after {
+  content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%;
+  background: var(--ink-3); transition: transform .12s, background .12s;
+}
+.x-switch input:checked + .x-switch-track { background: var(--accent-bg); border-color: var(--accent-bd); }
+.x-switch input:checked + .x-switch-track::after { transform: translateX(14px); background: var(--accent); }
+.x-switch input:focus-visible + .x-switch-track { outline: 2px solid var(--accent); outline-offset: 2px; }
+.x-switch input:disabled { cursor: not-allowed; }
+.x-switch input:disabled + .x-switch-track { opacity: 0.45; }
+
+/* ---------- 放弃 / 停止之后问一句原因：右下角的小条，不挡操作 ---------- */
+.x-ask {
+  position: fixed; right: 20px; bottom: 96px; z-index: 150;
+  width: min(400px, calc(100vw - 40px));
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 11px 13px 13px; overflow: hidden;
+  border-radius: var(--radius); border: 1px solid var(--border-strong);
+  background: var(--surface-2); color: var(--ink); box-shadow: var(--shadow);
+  animation: x-rise .16s ease;
+}
+.x-ask-q { font-size: 12.5px; font-weight: 650; }
+.x-ask-what { font-size: 11.5px; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.x-ask-btns { display: flex; flex-wrap: wrap; gap: 5px; }
+.x-ask-err { font-size: 11.5px; line-height: 1.5; color: var(--red); word-break: break-word; }
+.x-ask-life {
+  position: absolute; left: 0; bottom: 0; width: 100%; height: 2px;
+  background: var(--accent); opacity: 0.55; transform-origin: left center;
+  animation: x-drain 20s linear forwards;
+}
+.x-ask-life.x-paused { animation: none; opacity: 0; }
+@keyframes x-drain { from { transform: scaleX(1); } to { transform: scaleX(0); } }
+@keyframes x-rise { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+
+/* ---------- 窄屏 ---------- */
+@media (max-width: 899px) {
+  .x-big3 { grid-template-columns: 1fr; }
+}
+@media (max-width: 760px) {
+  .x-acts { max-width: none; justify-content: flex-start; }
+  .x-set-row { flex-direction: column; align-items: stretch; gap: 8px; }
+  .x-set-ctl { justify-content: flex-start; }
+  .x-facts { grid-template-columns: 1fr; }
+  .x-ask { left: 12px; right: 12px; bottom: 84px; width: auto; }
+  .x-toast { left: 12px; right: 12px; bottom: 12px; max-width: none; }
+}
+
+/* 交还提示条（只在「只认明确的交还」打开、并且有桌面处理中的事时出现） */
+.x-hb {
+  position: fixed; left: 50%; transform: translateX(-50%); bottom: 20px; z-index: 140; max-width: 420px;
+  display: flex; flex-direction: column; gap: 6px; padding: 10px 12px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 9px; box-shadow: 0 6px 24px rgba(0, 0, 0, .35);
+}
+.x-hb-title { font-size: 11.5px; color: var(--ink-3); }
+.x-hb-row { display: flex; align-items: center; gap: 10px; font-size: 12.5px; }
+.x-hb-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

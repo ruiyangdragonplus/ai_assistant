@@ -1,0 +1,97 @@
+{
+  "_说明": "团队模板：随代码发布的配置初值。团队层、个人层、项目层的设置都可以覆盖它。键的含义见设置里的「档案」页。",
+  "values": {
+    "principles": [
+      "主动接：我负责项目内的程序/工程/工具链/打包发版/技术排查，含未@我的群消息、机器人播报、玩家反馈",
+      "不接：策划（数值、玩法关卡设计、活动排期配置）与美术（出图、动效、资源制作）的事，除非点名要我做程序配合"
+    ],
+    "feeds.bundle_map": {
+      "com.metaslots.found": "FindTM2",
+      "com.unllg.bubblemerge": "BubbleWord3",
+      "com.unllg.foodflow": "FoodFlow1",
+      "com.efg.roommatch": "RoomMatch2",
+      "com.lkg.icemerge": "MergeX11",
+      "com.hlg.mergeck": "MergeCooking3",
+      "com.drg.asmrproject": "ProjectASMR2",
+      "com.unllg.smashblast": "SmashBlast1"
+    },
+    "feeds.service_map": {
+      "bubbleword3": "BubbleWord3",
+      "foodflow1": "FoodFlow1",
+      "roommatch2": "RoomMatch2",
+      "mergex11": "MergeX11",
+      "mergecooking3": "MergeCooking3",
+      "mergetm2": "MergeTM2",
+      "smashblast1": "SmashBlast1",
+      "projectasmr2": "ProjectASMR2",
+      "findtm2": "FindTM2",
+      "mergex5": "MergeX5",
+      "jigsawpuzzle1": "JigsawPuzzle1",
+      "arrowpuzzle10": "ArrowPuzzle10",
+      "triplematch": "TripleMatch",
+      "flowblast3": "FlowBlast3"
+    },
+    "jira.status.open": [
+      "open",
+      "to do",
+      "开放",
+      "待办"
+    ],
+    "jira.status.reopened": [
+      "reopened",
+      "重新打开"
+    ],
+    "jira.status.in_progress": [
+      "in progress",
+      "处理中"
+    ],
+    "jira.status.resolved": [
+      "resolved",
+      "已解决"
+    ],
+    "jira.status.done_extra": [
+      "closed",
+      "done",
+      "qa review",
+      "完成",
+      "已关闭"
+    ],
+    "jira.status.closed": [
+      "closed",
+      "done",
+      "完成",
+      "已关闭"
+    ],
+    "jira.status.handed_to_qa": [
+      "QA Review",
+      "已解决"
+    ],
+    "jira.bug_types": [
+      "bug",
+      "defect",
+      "故障",
+      "缺陷"
+    ],
+    "jira.transition.start": "开始任务|开始处理|开始|Start\\s*Progress|Start",
+    "jira.transition.start_exclude": "关闭|解决|重开|重新打开|Close|Resolve|Reopen",
+    "jira.transition.reopen": "重新打开|重开|Reopen",
+    "jira.transition.reopen_exclude": "关闭|解决|QA|Close|Resolve",
+    "jira.transition.resolve": "已解决|解决问题|解决|Resolve",
+    "jira.transition.resolve_exclude": "重新打开|关闭|QA|Reopen|Close",
+    "rules.env.worktree": {
+      "classic": "4. 子模块（如美术资源库）在 worktree 里没有检出，需要参考时只读访问主仓库：{repo}。\n5. 无法运行 Unity，改完后自己通读一遍 diff 做静态检查（空引用、漏改的引用点）。你结束后引擎会用 Roslyn 编译改动涉及的程序集，\n   有新增编译错误会把错误发回给你修。",
+      "generic": "4. 子模块在 worktree 里没有检出，需要参考时只读访问主仓库：{repo}。\n5. 这个环境里不能运行项目的构建和测试。改完后自己通读一遍 diff 做静态检查（空引用、漏改的引用点），\n   没验证到的点如实写进 questions，不要说成已验证。"
+    },
+    "rules.env.inplace": {
+      "classic": "4. 子模块（如美术资源库 Res）是别的仓库，只读：不要在里面改文件或提交。\n5. 改完必须先在主仓库里验证，再下结论。你的改动就在 Unity 编辑器打开的这份工程里，项目自带的 MCP（如 Unity 编辑器 funplay-*）\n   连的也是它：\n   - 让编辑器刷新 / 重新编译，确认 Console 没有新增的编译错误和报错；\n   - 能复现的问题要实际跑一遍（进 Play 模式、触发相关功能），确认现象已经消失；改界面的要打开对应界面看效果；\n   - 验证时的临时改动（场景、调试日志、测试数据、PlayerPrefs）验证完要还原，不要提交。\n   - 不是 Unity 工程，或改的不是运行时代码：用项目自己的构建 / 测试 / 检查命令验证。\n   做了哪些验证、结果如何，写进 summary 和 verify。没有可用的验证手段（MCP 连不上、编辑器没开）或没验证到的点，\n   如实写进 questions，不要说成已验证。\n   再通读一遍 diff 做静态检查（空引用、漏改的引用点）。你结束后引擎还会用 Roslyn 编译改动涉及的程序集，\n   有新增编译错误会把错误发回给你修。",
+      "generic": "4. 子模块是别的仓库，只读：不要在里面改文件或提交。\n5. 改完必须先验证，再下结论：\n   - 用项目自己的构建 / 测试 / 检查命令验证；\n   - 能复现的问题要实际跑一遍，确认现象已经消失；\n   - 验证时的临时改动（调试日志、测试数据）验证完要还原，不要提交。\n   做了哪些验证、结果如何，写进 summary 和 verify。没有可用的验证手段或没验证到的点，\n   如实写进 questions，不要说成已验证。\n   再通读一遍 diff 做静态检查（空引用、漏改的引用点）。"
+    },
+    "layout.resource_path": "Res",
+    "jira.notice_chats": [
+      "工作通知"
+    ],
+    "jira.notice_senders": [
+      "工具人小龙"
+    ]
+  }
+}

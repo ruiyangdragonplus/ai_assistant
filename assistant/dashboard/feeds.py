@@ -9,6 +9,7 @@ import threading
 import time
 from datetime import datetime, timedelta
 
+import archive
 import platform_compat
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -25,35 +26,8 @@ _state = {
     "updated_at": "",
 }
 
-# 经本地 ProjectSettings.asset 核实的真实包名 → 项目名映射（绝不做臆测别名）
-BUNDLE_ID_TO_PROJECT = {
-    "com.metaslots.found": "FindTM2",
-    "com.unllg.bubblemerge": "BubbleWord3",
-    "com.unllg.foodflow": "FoodFlow1",
-    "com.efg.roommatch": "RoomMatch2",
-    "com.lkg.icemerge": "MergeX11",
-    "com.hlg.mergeck": "MergeCooking3",
-    "com.drg.asmrproject": "ProjectASMR2",
-    "com.unllg.smashblast": "SmashBlast1",
-}
-
-# 经核实的精确服务名 → 项目名映射（与 projects.json 精确匹配并用，不含其他项目如 project_asmr1 / bubble_sort1 / makeover_match / findtm3 / findtm5）
-EXACT_SERVICE_TO_PROJECT = {
-    "bubbleword3": "BubbleWord3",
-    "foodflow1": "FoodFlow1",
-    "roommatch2": "RoomMatch2",
-    "mergex11": "MergeX11",
-    "mergecooking3": "MergeCooking3",
-    "mergetm2": "MergeTM2",
-    "smashblast1": "SmashBlast1",
-    "projectasmr2": "ProjectASMR2",
-    "findtm2": "FindTM2",
-    "mergex5": "MergeX5",
-    "jigsawpuzzle1": "JigsawPuzzle1",
-    "arrowpuzzle10": "ArrowPuzzle10",
-    "triplematch": "TripleMatch",
-    "flowblast3": "FlowBlast3",
-}
+# 包名、服务名到项目的对应是配置：团队模板里有初值（都是核实过的，不做臆测别名），项目档案里可以追加。
+# 取法见 archive.bundle_map() / archive.service_map()
 
 ENV_SUFFIX_RE = re.compile(r"([_\-](?:dev|development|prod|production|staging|stage|test|qa|debug|release))+$", re.I)
 
@@ -109,26 +83,27 @@ def _infer_service_project(service):
     if not s:
         return ""
     stripped = ENV_SUFFIX_RE.sub("", s)
-    return EXACT_SERVICE_TO_PROJECT.get(_norm_key(stripped), "")
+    return archive.service_map().get(_norm_key(stripped), "")
 
 
 def _infer_upload_project(target, artifact, content="", project_of=None):
     """包包上传的严格匹配：优先核实过的包名，其次对目标/产物做精确项目名边界匹配。"""
     low_target = (target or "").strip().lower()
-    if low_target in BUNDLE_ID_TO_PROJECT:
-        return BUNDLE_ID_TO_PROJECT[low_target]
-    for bid, proj in BUNDLE_ID_TO_PROJECT.items():
+    bundles = archive.bundle_map()
+    if low_target in bundles:
+        return bundles[low_target]
+    for bid, proj in bundles.items():
         if bid in (content or "").lower():
             return proj
-    # 精确检查 artifact / target 的前缀或独立单词（避免 findtm3 撞到 find、arrow_puzzle1 撞到 arrow）
+    # 精确检查 artifact / target 的前缀或独立单词（避免名字更长的别的项目撞到短名字上）
     blob = f"{target or ''} {artifact or ''}".lower()
-    for norm_name, proj in EXACT_SERVICE_TO_PROJECT.items():
+    for norm_name, proj in archive.service_map().items():
         if norm_name in _norm_key(target or "") or norm_name in _norm_key(artifact or ""):
-            # 确保没有紧跟不同数字（例如 FindTM2 不匹配 FindTM20，ArrowPuzzle1 不匹配 ArrowPuzzle10）
+            # 确保没有紧跟不同数字（名字后面多一位数字的是另一个项目）
             pat = re.escape(proj.lower()).replace("_", "[_\\-]?")
             if re.search(rf"(?<![a-z0-9]){pat}(?![a-z0-9])", blob, re.I):
                 return proj
-            # 兼容下划线写法如 find_tm2 / bubble_word3 / room_match2
+            # 兼容单词之间、字母和数字之间带下划线的写法
             snake = re.sub(r"([a-z])(\d)", r"\1_?\2", re.sub(r"([a-z])([A-Z])", r"\1_?\2", proj)).lower()
             if re.search(rf"(?<![a-z0-9]){snake}(?![a-z0-9])", blob, re.I):
                 return proj
@@ -274,7 +249,7 @@ def parse_events(events, project_of=None, max_per_kind=60):
             it = parse_server_build_event(ev, project_of)
             if it:
                 srv.append(it)
-    # 从已识别的上传记录里自动学习包名 → 项目名映射（如 com.bestplaygame.ckfind → FindTM2）
+    # 从已识别的上传记录里自动学习包名 → 项目名映射
     pkg_proj = {}
     for u in uploads:
         if u["project"] and "." in u["target"] and " " not in u["target"]:

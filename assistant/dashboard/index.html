@@ -667,6 +667,14 @@ pre.code {
           </div>
         </div>
 
+        <div class="panel" id="unassignedPanel" hidden>
+          <div class="panel-hd">
+            <h2>未归属 <span class="tag" id="unassignedCount">0</span></h2>
+            <span class="sub">判为需要处理，但项目没有登记或认不出 · 不会自动派活</span>
+          </div>
+          <div class="panel-bd flush" id="unassignedList"></div>
+        </div>
+
         <div class="grid-2">
           <div class="panel">
             <div class="panel-hd">
@@ -768,7 +776,7 @@ pre.code {
             <div class="panel-bd" id="pfBody"><div class="empty">选择项目并点击「巡检」或「生成文档」（严格只读，不修改仓库）。</div></div>
           </div>
 
-          <!-- Review Notes Validator & device-qa -->
+          <!-- Review Notes Validator 和真机冒烟 -->
           <div style="display:flex;flex-direction:column;gap:16px">
             <div class="panel">
               <div class="panel-hd">
@@ -1080,6 +1088,27 @@ function visibleReqGroups() {
   return groupReqs().filter(g => showNon || g.items.some(i => mineSet.has(i.message_id)));
 }
 
+// 「未归属」：判为需要处理、但项目没登记或认不出的消息。后端按 keep_unassigned 开关给，关着时是空的。只在没选具体项目时显示
+function unassignedItems() { return PROJ_FILTER ? [] : ((D.unassigned || {}).items || []); }
+const UNASSIGNED_TAG = { direct: "单聊", unregistered: "未登记", unknown: "认不出项目" };
+function renderUnassigned() {
+  const items = unassignedItems();
+  $("#unassignedPanel").hidden = !items.length;
+  $("#unassignedCount").textContent = items.length;
+  $("#unassignedList").innerHTML = items.slice(0, 30).map(it => {
+    const open = `openReqDetail('${esc(it.message_id)}')`;
+    return `<div class="row"><div class="row-main open-detail" role="button" tabindex="0" title="看完整消息、前后对话和 AI 的判断"
+        onclick="${open}" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();${open}}">
+      <div class="row-title"><span class="tag amber">${esc(UNASSIGNED_TAG[it.tag] || it.tag)}</span>${it.project ? `<span class="tag">${esc(it.project)}</span>` : ''}<span>${esc(it.title)}</span></div>
+      <div class="row-desc">${esc(it.chat)} · ${esc(it.sender)} · ${esc(shortTime(it.when))}${it.ids.length > 1 ? ` · ${it.ids.length} 条合并` : ''}</div>
+    </div><div class="row-acts">
+      <button class="btn sm" onclick="${open}">详情</button>
+      <button class="btn sm ok" title="标记已处理" onclick='markHandled(${esc(JSON.stringify(it.ids))},true)'>已处理</button>
+      <button class="btn sm ghost" title="不是需要我处理的事" onclick="overrideReq('${esc(it.message_id)}',false)">不是我的</button>
+    </div></div>`;
+  }).join("");
+}
+
 // 顶栏页签数量是动态的：只摆「现在有事」的项目（有待办、构建/上传失败、AI 正在处理，或当前选中的），
 // 没事的收进「其余 N」。来了待办自动冒出来，清空后自动收回。项目不多时全摆出来，省得多点一下。
 const PROJ_FOLD_MIN = 5;
@@ -1253,7 +1282,7 @@ function renderBadges() {
   const reqs = visibleReqGroups().length;
   const jiraMine = ((D.jira || {}).mine || []).filter(j => isMyProj(j.mapped_project)).length;
   const ov = $("#nb-overview");
-  ov.textContent = dec + reqs + jiraMine;
+  ov.textContent = dec + reqs + jiraMine + unassignedItems().length;
   ov.className = "nav-badge" + (dec ? " red" : "");
 
   const activeTasks = ((D.auto || {}).tasks || []).filter(t => isMyProj(t.project) && ["diagnosing", "queued", "running", "desktop", "review", "applying"].includes(t.status)).length;
@@ -1452,6 +1481,7 @@ function renderOverview() {
   if (rp) rp.className = "panel" + (hasHighReq ? " alert" : mineReqsCount > 0 ? " accent" : "");
   rc.className = "tag" + (hasHighReq ? " red" : mineReqsCount > 0 ? " accent" : "");
   rc.textContent = reqs.length;
+  renderUnassigned();
   // AI 拿不准（判为不是我的、但置信度居中）的消息：一键确认，确认结果进先例库，越用越准
   const asks = (D.requirements || []).filter(r => r.ask && !r.show && r.override == null && !r.handled && isMyProj(r.project) && matchProj(r.project || ""));
   const askHtml = asks.length ? `<div class="row" style="background:rgba(245,158,11,.06)"><div class="row-main">
@@ -1825,7 +1855,7 @@ async function checkNotes() {
 
 async function triggerDeviceQa() {
   const p = $("#pfProject").value || PROJ_FILTER || "";
-  const r = await post("/api/device_qa/run", { project: p });
+  const r = await post("/api/smoke/run", { project: p });
   toast(r.entry ? r.entry.note : "已完成探测");
   loadData();
 }
@@ -1836,7 +1866,7 @@ function renderDailyPanels() {
   const dev = ex.devices || {};
   const runs = ex.device_runs || [];
   $("#dqaBody").innerHTML = `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;margin-bottom:8px">
-    <span class="tag ${dev.has_device_qa ? 'green' : ''}">device-qa ${dev.has_device_qa ? '已就绪' : '未找到'}</span>
+    <span class="tag ${dev.has_device_qa ? 'green' : ''}">冒烟工具${dev.has_device_qa ? '已就绪' : '未找到'}</span>
     <span class="tag ${dev.device_count ? 'accent' : ''}">在线真机 ${dev.device_count || 0}</span>
     ${(dev.android || []).concat(dev.ios || []).slice(0, 3).map(id => `<span class="mono" style="font-size:11px;color:var(--ink-3)">${esc(id)}</span>`).join("")}
   </div>` + (runs.length ? runs.slice(0, 3).map(x => `<div style="font-size:11.5px;color:var(--ink-2);padding:3px 0;border-top:1px solid var(--border)"><span class="mono">${shortTime(x.time)}</span> [${esc(x.project)}] ${esc(x.note)}</div>`).join("") : `<div style="font-size:11.5px;color:var(--ink-3)">暂无冒烟记录</div>`);
@@ -2771,7 +2801,7 @@ async function sendNudge(id) {
 function openReminderAdd() {
   const projs = (D.my_projects || []).map(p => `<option value="${esc(p)}">${esc(p)}</option>`).join("");
   openModal("新建智能提醒", `
-    <div class="field"><label>提醒内容</label><input class="input" id="rmTitle" placeholder="例如：72h 后重出 ProjectASMR2 iOS 包 / code5 上传完通知杨锐提审"></div>
+    <div class="field"><label>提醒内容</label><input class="input" id="rmTitle" placeholder="例如：72 小时后重出某项目的 iOS 包 / 某个包上传完提醒我提审"></div>
     <div class="form-row">
       <div class="field"><label>触发类型</label><select class="select" id="rmKind" onchange="$('#rmTimeBox').hidden=this.value!=='time';$('#rmEvtBox').hidden=this.value!=='event'"><option value="time">定时 / 延迟小时</option><option value="event">流水线事件触发</option></select></div>
       <div class="field"><label>关联项目（可选）</label><select class="select" id="rmProj"><option value="">不限</option>${projs}</select></div>
@@ -3069,5 +3099,6 @@ loadData();
 setInterval(loadData, 15000);
 </script>
 <script src="/csm-shell.js"></script>
+<script src="/x/boot.js"></script>
 </body>
 </html>

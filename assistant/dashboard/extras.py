@@ -1,4 +1,4 @@
-"""P2 增强模块：效能与成本统计、条件型提醒、晨报/收工日报、听记行动项联动、device-qa 真机冒烟。"""
+"""P2 增强模块：效能与成本统计、条件型提醒、晨报/收工日报、听记行动项联动、真机冒烟。"""
 import json
 import os
 import re
@@ -10,6 +10,7 @@ import uuid
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 
+import attribution
 import platform_compat
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -25,7 +26,7 @@ _state = {
     "last_digest": {"morning": "", "evening": ""},
     "minutes_items": [],      # 听记行动项
     "minutes_status": {"state": "idle", "msg": "", "at": ""},
-    "device_runs": [],        # device-qa 冒烟记录
+    "device_runs": [],        # 真机冒烟记录
 }
 
 
@@ -400,6 +401,7 @@ def build_digest(kind, snap, autorun_payload, promises_out, promises_in, reopens
         lines = [f"☀️ 晨报 · {now_str}", ""]
         lines.append(f"• 待拍板：开工确认 {len(awaiting)} / 待审核 {len(review)} / QA 打回 {len(reopens or [])}")
         lines.append(f"• 待办盘点：新需求 {len(reqs)} / 我的 Jira {len(jira_mine)}")
+        lines += attribution.digest_lines((snap or {}).get("requirements"), allowed)
         if overdue_out or overdue_in:
             lines.append(f"• 逾期提醒：我答应的事 {len(overdue_out)} 条 / 等别人的事 {len(overdue_in)} 条")
         if build_fails or fsum.get("upload_collisions") or fsum.get("upload_failures") or fsum.get("export_failures"):
@@ -442,6 +444,7 @@ def build_digest(kind, snap, autorun_payload, promises_out, promises_in, reopens
         for t in done_today[:5]:
             lines.append(f"  - [{t.get('project','')}] {t.get('title','')[:46]} ({t.get('status')})")
     lines.append(f"• 钉钉需求已处理：{len(handled_reqs)} 条 · 仍待处理：{len(reqs)} 条")
+    lines += attribution.digest_lines((snap or {}).get("requirements"), allowed)
     lines.append(f"• 仍在跟踪：我的承诺 {len(open_out)} 条 / 等别人 {len(open_in)} 条 / 我的 Jira {len(jira_mine)} 条")
     if fsum.get("upload_collisions") or fsum.get("upload_failures"):
         lines.append(f"• 上传提醒：撞号 {fsum.get('upload_collisions',0)} / 失败 {fsum.get('upload_failures',0)}，注意明日发版")
@@ -540,10 +543,10 @@ def act_minute_item(iid, status):
     return False, "找不到该行动项"
 
 
-# ---------- 5. device-qa 真机冒烟状态 ----------
+# ---------- 5. 真机冒烟状态 ----------
 
 def probe_devices():
-    """只读探测当前连接的 Android / iOS 真机设备与 device-qa 可用性。"""
+    """只读探测当前连接的 Android / iOS 真机设备，以及冒烟工具（目录由环境变量给出）在不在。"""
     android, ios = [], []
     adb = shutil.which("adb")
     if adb:
@@ -581,7 +584,7 @@ def record_device_run(project, repo_path, note="手动发起冒烟"):
         "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "devices": dev["android"] + dev["ios"],
         "status": "ready" if dev["device_count"] else "no_device",
-        "note": (f"已检测到 {dev['device_count']} 台设备，可执行 device-qa 冒烟" if dev["device_count"] else "未检测到在线真机（请连接 USB 后重试）") if note == "手动发起冒烟" else note,
+        "note": (f"已检测到 {dev['device_count']} 台设备，可执行真机冒烟" if dev["device_count"] else "未检测到在线真机（请连接 USB 后重试）") if note == "手动发起冒烟" else note,
     }
     with lock:
         _state["device_runs"].insert(0, entry)

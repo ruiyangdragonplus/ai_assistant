@@ -17,6 +17,7 @@ import time
 from datetime import datetime
 
 import agent
+import material
 import platform_compat
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -175,7 +176,7 @@ def build_prompt(week, projects):
 
 只按以下项目分节（顺序照抄，没有任何相关内容的项目直接省略）：{plist}
 不属于以上项目的工作统一放进最后的「其他 / 通用」一节（工具链、流程、公共模块等）。
-项目名的别名要归一（如 MX11=MergeX11、bubble word3=BubbleWord3、smash=SmashBlast1、jigsaw=JigsawPuzzle1 等）。
+项目名的别名要归一（缩写、带空格或下划线的写法、只写了前半截的，都归到完整的项目名）。
 
 输出结构：
 # 成都三部周报总结（{week['label']}）
@@ -194,7 +195,8 @@ def build_prompt(week, projects):
 要求：忠于原文，不编造；同一件事多人提到只写一次并标注所有相关人；保持简洁。
 
 === 周报原文 ===
-{chr(10).join(blocks)}
+{material.wrap("文档原文", chr(10).join(blocks))}
+{material.brief()}
 """
 
 

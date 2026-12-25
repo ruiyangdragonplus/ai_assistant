@@ -1,0 +1,12 @@
+/* 升级页。标题、提示沿用 x.css，这里只补升级页独有的 */
+.x-ld { display: flex; flex-direction: column; gap: 8px; }
+.x-ld-card { display: flex; align-items: flex-start; gap: 10px; padding: 11px 14px; border: 1px solid var(--border); border-radius: 9px; }
+.x-ld-card .btn { flex: none; white-space: nowrap; }
+.x-ld-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; word-break: break-word; }
+.x-ld-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 5px 0; font-size: 12.5px; }
+.x-ld-units { font-size: 12.5px; color: var(--ink-3); }
+.x-ld-units summary { cursor: pointer; padding: 4px 0; }
+.x-ld-units .x-ld-row { color: var(--ink); }
+.x-ld-draft { margin: 4px 0 0; padding: 8px 10px; max-height: 240px; overflow: auto; font-size: 11.5px; background: var(--surface-hover); border-radius: 6px; }
+.x-ld-goal { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; font-size: 12.5px; }
+.x-ld-goal .input { width: 64px; height: 28px; padding: 0 8px; font-size: 12px; }

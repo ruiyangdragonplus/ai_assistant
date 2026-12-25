@@ -15,6 +15,7 @@ from collections import Counter
 from datetime import datetime, timedelta
 
 import agent
+import archive
 import discovery
 import identity
 import learning
@@ -41,11 +42,8 @@ _SKIP_MEM_DIR = ("scratch", "private-tmp", "-tmp-", "spare")
 PROMPT_VERSION = "5"  # 提炼提示词变化时改这里，让旧缓存失效
 PROJECTS_FILE = os.path.join(DATA_DIR, "projects.json")
 
-# 我的分工原则（用户明确给出的，固定写进画像，优先于 AI 从记忆里归纳的说法）
-WORK_PRINCIPLES = [
-    "主动接：我负责项目内的程序/工程/工具链/打包发版/技术排查，含未@我的群消息、机器人播报、玩家反馈",
-    "不接：策划（数值、玩法关卡设计、活动排期配置）与美术（出图、动效、资源制作）的事，除非点名要我做程序配合",
-]
+# 我的分工原则（使用者明确给出的，固定写进画像，优先于 AI 从记忆里归纳的说法）是个人层的配置：
+# 初值在团队模板里，每个人在档案页改成自己的。取法见 archive.principles()
 
 USER_FILE = os.path.join(DATA_DIR, "workprofile.json")  # 本人确认状态与手动补充说明
 
@@ -256,7 +254,7 @@ def memory_source(mems):
 
 
 def distill_prompt(me, source, git_stats="", people=""):
-    principles = "\n".join(f"- {p}" for p in WORK_PRINCIPLES)
+    principles = "\n".join(f"- {p}" for p in archive.principles())
     return f"""根据「{me}」本机 Claude Code 在各工作项目的长期记忆索引和长期 Git 提交统计，提炼{me}的工作职责画像。
 画像会附在每次钉钉消息研判的提示词里，用来判断消息该不该{me}处理，所以必须**精准、极简**：只写工作内容和工作性质，不写过程、经验、坑点、形容词和解释。
 
@@ -397,7 +395,7 @@ def build(me, project_of, my_projects, verdicts=None, events_file=None, extra_re
 
 def render(d):
     """研判用的精简画像：原则 + 本人补充 + 提炼出的职责 + 量化投入 + 纠正记录。细节只在提炼阶段使用。"""
-    lines = [f"分工原则：{p}" for p in WORK_PRINCIPLES]
+    lines = [f"分工原则：{p}" for p in archive.principles()]
     notes = (load_user().get("notes") or "").strip()
     if notes:
         lines.append("本人补充（最高优先）：" + "；".join(l.strip() for l in notes.splitlines() if l.strip()))

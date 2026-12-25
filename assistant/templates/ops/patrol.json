@@ -1,0 +1,11 @@
+{
+  "name": "巡检看板",
+  "aliases": ["巡检", "过一遍看板", "看板过一遍"],
+  "summary": "把这个项目看板上的工单拉下来过一遍，给出分发表。分发表在巡检页确认",
+  "params": [],
+  "steps": [
+    {"run": "patrol", "with": {}, "label": "开始一次巡检"}
+  ],
+  "level": "confirm",
+  "projects": ["*"]
+}

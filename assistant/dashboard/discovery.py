@@ -264,7 +264,7 @@ def _norm_token(text: str) -> str:
 
 
 def _match_template(folder_name: str, remote_url: str, template_projects: list[dict] | None) -> dict | None:
-    """按项目名/别名/Jira Key 匹配仓库；命中多个时取最长（最具体）的别名，避免 mx1 抢 mx11。"""
+    """按项目名/别名/Jira Key 匹配仓库；命中多个时取最长（最具体）的别名，避免短别名抢走名字更长的项目。"""
     blob = f"{folder_name} {remote_url}".lower()
     blob_norm = _norm_token(blob)
     best, best_len = None, 0
@@ -597,7 +597,7 @@ def _ai_assign(projects_slim: list[dict], repos_slim: list[dict], claude_bin: st
     prompt = (
         "你是游戏项目仓库归属判定助手。下面是已配置的项目（含别名、Jira Key、已关联仓库）和本机扫描到的候选仓库只读元数据（不要调用任何工具）。\n"
         "请判断每个候选仓库属于哪个已配置项目。判断依据：目录名、remote 地址、Unity 产品名/包名、README、最近提交信息、已关联仓库的命名规律（例如同项目的代码仓与美术仓）。\n"
-        "规则：只能从已配置项目里选；拿不准就填 null，宁缺毋滥；不同项目名相近时（如 MergeX1 与 MergeX11）要看清完整名称；备份/临时/无关仓库填 null。\n"
+        "规则：只能从已配置项目里选；拿不准就填 null，宁缺毋滥；不同项目名相近时（只差末尾一位数字的也是两个项目）要看清完整名称；备份/临时/无关仓库填 null。\n"
         '输出严格 JSON：{"repos":[{"path":"...","project":"项目名或null","confidence":"high|medium|low","reason":"一句中文依据"}]}\n'
         f"已配置项目：{json.dumps(projects_slim, ensure_ascii=False)}\n"
         f"候选仓库：{json.dumps(repos_slim, ensure_ascii=False)}"

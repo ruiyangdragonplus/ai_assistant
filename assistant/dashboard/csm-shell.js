@@ -857,6 +857,11 @@
         </div>
       </div>
       <div class="csm-card">
+        <strong>消息归属</strong>
+        <div class="csm-muted" style="margin-top:4px">默认只展示已登记项目里的需求。打开后，判为需要你处理、但项目没有登记或认不出的消息（含别人单聊发来的问题）会进「今日待办」的「未归属」分组并照常提醒。这些消息不会被自动派活。</div>
+        <label class="csm-muted" style="display:block;margin-top:10px"><input type="checkbox" id="csm-st-unassigned" ${st.keep_unassigned ? 'checked' : ''}> 保留未归属的消息</label>
+      </div>
+      <div class="csm-card">
         <strong>定时晨报 / 收工日报（发到钉钉单聊）</strong>
         <div class="csm-grid" style="margin-top:10px">
           <div><label class="csm-muted"><input type="checkbox" id="csm-dg-m-on" ${dc.morning_enabled ? 'checked' : ''}> 自动晨报</label><input class="csm-input" id="csm-dg-m-time" value="${esc(dc.morning_time || '10:00')}" style="width:100%;margin-top:6px"></div>
@@ -875,6 +880,7 @@
       try {
         const patch = { daily_budget: Number(bd.querySelector('#csm-st-budget').value || 20) };
         patch.worktree_root = (bd.querySelector('#csm-st-wtroot').value || '').trim();
+        patch.keep_unassigned = bd.querySelector('#csm-st-unassigned').checked;
         patch.ai_models = {};
         bd.querySelectorAll('.csm-st-ai').forEach(el => { patch.ai_models[el.dataset.purpose] = (el.value || '').trim(); });
         await api('/api/auto/settings', { method: 'POST', body: { patch } });
@@ -1113,7 +1119,7 @@
           <div class="csm-muted" style="margin-top:4px">AI 读取本机 Claude 记忆与各仓库的长期提交，提炼出你负责的项目、工种和分工，用来判断钉钉消息该不该你处理。提交统计和你的纠正随时在本地更新；职责只在出现新项目或记忆积累较多时（至少间隔 3 天）才由 AI 重新提炼，以节省 token。个人项目不会纳入；所有数据只在本机读取，提炼时交给你本人的 Claude 账号处理。</div>
         </details>
         <details class="csm-fold" ${st.notes ? 'open' : ''}><summary>补充或纠正（最高优先）</summary>
-          <div class="csm-muted" style="margin:2px 0 6px">一行一条，例如：MergeTM2 也归我负责；JigsawPuzzle1 已不归我</div>
+          <div class="csm-muted" style="margin:2px 0 6px">一行一条，例如：某项目也归我负责；某项目已不归我</div>
           <textarea class="csm-textarea" id="csm-wp-notes" style="min-height:64px">${esc(st.notes || '')}</textarea>
         </details>
         <div class="csm-wp-footer">

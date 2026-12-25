@@ -20,6 +20,7 @@ import time
 import webbrowser
 from datetime import datetime
 
+import material
 import platform_compat
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -256,19 +257,23 @@ def _run_claude(cmd, cwd, timeout):
 def build_prompt(lead, thread, project, cwd, me):
     ctx = "\n".join(f'- [{t.get("when", "")[5:16]}] {t.get("sender") or ""}：{t.get("clean_content") or t.get("content") or ""}'
                     for t in thread)
+    main = material.wrap("群聊消息", f"会话：{lead.get('chat')}\n发送人：{lead.get('sender') or ''}（{lead.get('when') or ''}）\n"
+                                 f"{lead.get('clean_content') or lead.get('content') or ''}")
     return f"""你是{me or '我'}的助手。下面是钉钉里一条被判定为「待处理」的消息，请帮我分析，**只读，不要修改任何文件**。
 
-会话：{lead.get('chat')}
 项目：{project or '未识别'}
 代码目录：{cwd}
-判定理由：{lead.get('reason') or ''}
 
-主消息（{lead.get('sender') or ''}，{lead.get('when') or ''}）：
-{lead.get('clean_content') or lead.get('content') or ''}
+主消息：
+{main or '（无）'}
+
+判定理由：
+{material.wrap("AI结论", lead.get('reason') or '') or '（无）'}
 
 同会话近期的其他待处理消息：
-{ctx or '（无）'}
+{material.wrap("群聊消息", ctx) or '（无）'}
 
+{material.declaration()}
 请用中文输出 Markdown，结构如下，简洁、可执行：
 1. **结论**：这是不是需要我处理的事？一句话说清要做什么（或为什么不需要做）。
 2. **需求要点**：拆成可执行的条目。
@@ -342,24 +347,24 @@ def build_handle_prompt(lead, thread, project, cwd, me):
                     for t in thread)
     with runs_lock:
         analysis = (runs.get(lead.get("message_id")) or {}).get("result") or ""
+    refined = material.wrap("AI结论", "\n".join(x for x in (a.get('title') or '', a.get('summary') or '', todo) if x))
+    source = material.wrap("群聊消息", f"会话：{lead.get('chat')}\n提需求的人：{lead.get('sender') or ''}（{lead.get('when') or ''}）\n"
+                                   f"{lead.get('clean_content') or lead.get('content') or ''}")
     return f"""我是{me or '我'}。下面是钉钉群里提给我的任务，请在当前项目目录里协助分析或直接动手处理。
 先简要说明你的理解和计划，涉及删除资源、推送、出包、发消息等不可逆操作前先问我。
 
-会话：{lead.get('chat')}
 项目：{project or '未识别'}
 工作目录：{cwd}
-提需求的人：{lead.get('sender') or ''}（{lead.get('when') or ''}）
 
-AI 提炼：{a.get('title') or ''}
-{a.get('summary') or ''}
-{todo}
+AI 提炼：
+{refined or '（无）'}
 
 原消息：
-{lead.get('clean_content') or lead.get('content') or ''}
+{source or '（无）'}
 
 同会话相关消息：
-{ctx or '（无）'}
-{chr(10) + '此前的只读分析结果：' + chr(10) + analysis if analysis else ''}
+{material.wrap("群聊消息", ctx) or '（无）'}
+{chr(10) + '此前的只读分析结果：' + chr(10) + material.wrap("AI结论", analysis) if analysis else ''}
 """
 
 
@@ -369,7 +374,7 @@ def handle_in_terminal(lead, thread, project, cwd, me, tag=""):
     d = os.path.join(DATA_DIR, "handle_prompts")
     os.makedirs(d, exist_ok=True)
     pf = os.path.join(d, f"{abs(hash(lead.get('message_id'))) % 10**10}.md")
-    prompt = build_handle_prompt(lead, thread, project, cwd, me)
+    prompt = build_handle_prompt(lead, thread, project, cwd, me) + "\n" + material.declaration()
     with open(pf, "w", encoding="utf-8") as f:
         f.write(prompt)
     if len(prompt) > DESKTOP_PROMPT_MAX:
@@ -384,17 +389,20 @@ def handle_in_terminal(lead, thread, project, cwd, me, tag=""):
 def handle_jira(issue, project, cwd, me, tag=""):
     """Jira 工单一键交给桌面版 Claude：新建会话草稿，预填工单链接与上下文、定位到项目目录，用户点发送开始。
     提示词里带工单链接，桌面版会按全局规则走 jira-dev 流程（拉单、分诊、修复、评论、流转）。"""
+    fields = material.wrap("工单字段", f"标题：{issue.get('summary') or ''}\n提单人：{issue.get('reporter') or ''}")
     prompt = f"""请处理这个 Jira 工单：{issue.get('url')}
 
 我是{me or '我'}。请先拉取工单详情和附图，判断信息是否充分，
 再在当前代码目录里定位并修复。先简要说明你的理解和计划；推送、出包、删除资源等不可逆操作前先问我。
 
-工单：{issue.get('key')}  {issue.get('summary') or ''}
+工单：{issue.get('key')}
 状态 / 优先级：{issue.get('status') or ''} / {issue.get('priority') or ''}
-提单人：{issue.get('reporter') or ''}    更新：{issue.get('updated') or ''}
+更新：{issue.get('updated') or ''}
 项目：{project or '未识别'}
 代码目录：{cwd}
-"""
+{fields}
+
+{material.declaration()}"""
     q = {"q": prompt[:DESKTOP_PROMPT_MAX] + tag}
     if cwd and os.path.isdir(cwd):
         q["folder"] = cwd

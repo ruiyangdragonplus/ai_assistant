@@ -31,8 +31,10 @@ import urllib.request
 from datetime import datetime
 
 import agent
+import archive
 import authz
 import jenkins
+import material
 import resrelay
 import rules
 import compilecheck
@@ -73,6 +75,7 @@ DEFAULT_SETTINGS = {
     "settle_min": 15,           # 自动派活前，需求所在会话需安静这么久（分钟）
     "ready_check": True,        # 安静后再让 AI 判断需求是否已定稿、信息是否足够
     "follow_updates": True,     # 派活后同一需求有追加消息时，自动带上新消息让 Claude 续改
+    "keep_unassigned": False,   # 判为需要处理、但项目没登记或认不出的消息：进「未归属」分组并照常提醒（关 = 和原来一样不展示）
 }
 AUTH_LOG_KEPT = 200
 ACTIVE = ("diagnosing", "awaiting", "queued", "running", "desktop", "review", "applying")
@@ -359,7 +362,8 @@ def update_settings(patch):
         for k, v in patch.items():
             if k == "compile_fix_rounds":
                 st[k] = max(0, min(5, int(v)))
-            elif k in ("ready_check", "follow_updates", "build_only_mine", "compile_check", "card_approve", "inplace"):
+            elif k in ("ready_check", "follow_updates", "build_only_mine", "compile_check", "card_approve", "inplace",
+                       "keep_unassigned"):
                 st[k] = bool(v)
             elif k == "res_settle_min":
                 st[k] = max(0, min(240, int(v)))
@@ -833,23 +837,8 @@ SYSTEM_RULES = """你是在后台无人值守运行的自主执行 Agent，替�
  "jira_comment": "修复说明（Jira 任务才需要）"}}
 """
 
-# worktree 模式（构建修复 / 资源接力，以及旧任务）：改动在独立 worktree 里，碰不到 Unity 编辑器打开的那份工程
-WORKTREE_ENV_RULES = """4. 子模块（如美术资源库）在 worktree 里没有检出，需要参考时只读访问主仓库：{repo}。
-5. 无法运行 Unity，改完后自己通读一遍 diff 做静态检查（空引用、漏改的引用点）。你结束后引擎会用 Roslyn 编译改动涉及的程序集，
-   有新增编译错误会把错误发回给你修。"""
-
-# 主仓库模式：改动就在 Unity 编辑器打开的那份工程里，必须先验证再下结论
-INPLACE_ENV_RULES = """4. 子模块（如美术资源库 Res）是别的仓库，只读：不要在里面改文件或提交。
-5. 改完必须先在主仓库里验证，再下结论。你的改动就在 Unity 编辑器打开的这份工程里，项目自带的 MCP（如 Unity 编辑器 funplay-*）
-   连的也是它：
-   - 让编辑器刷新 / 重新编译，确认 Console 没有新增的编译错误和报错；
-   - 能复现的问题要实际跑一遍（进 Play 模式、触发相关功能），确认现象已经消失；改界面的要打开对应界面看效果；
-   - 验证时的临时改动（场景、调试日志、测试数据、PlayerPrefs）验证完要还原，不要提交。
-   - 不是 Unity 工程，或改的不是运行时代码：用项目自己的构建 / 测试 / 检查命令验证。
-   做了哪些验证、结果如何，写进 summary 和 verify。没有可用的验证手段（MCP 连不上、编辑器没开）或没验证到的点，
-   如实写进 questions，不要说成已验证。
-   再通读一遍 diff 做静态检查（空引用、漏改的引用点）。你结束后引擎还会用 Roslyn 编译改动涉及的程序集，
-   有新增编译错误会把错误发回给你修。"""
+# 任务说明里关于环境和验证的那一段，按工程类型各有一份，是团队层的配置（初值在团队模板里）。
+# 两种模式各一段：改动在独立 worktree 里的，和直接在主仓库里改的（必须先验证再下结论）。取法见 env_rules()
 
 INPLACE_RULES = """1. {where_line}引擎已经为本任务从 {base} 开出并切到任务分支 {branch}，直接在主仓库里改，
    Unity 编辑器看到的就是你的改动。不要切换 / 新建 / 删除分支，不要 stash、reset、restore、clean、rebase、merge：这些由引擎负责。
@@ -887,7 +876,7 @@ def legacy_cwd(t):
 
 
 def resolve_claude_cwd(t):
-    """新任务的启动目录：项目设置里仓库的 claude_cwd 覆盖（如 MergeX11 的 MCP 挂在另一份工程目录下），
+    """新任务的启动目录：项目设置里仓库的 claude_cwd 覆盖（有的项目的 MCP 挂在另一份工程目录下），
     不存在则回退项目主仓库 t["repo"]。"""
     c = str((t.get("repo_meta") or {}).get("claude_cwd") or "").strip()
     if c:
@@ -970,17 +959,20 @@ def build_prompt(t):
         try:
             items = HOOKS["prepare_media"](t) or []
             if items:
-                media_block = "\n\n## 附件（已按需下载到本机，可直接用 Read 工具查看图片/文件）\n" + "\n".join(
+                media_block = "\n\n## 附件（已按需下载到本机，可直接用 Read 工具查看图片/文件）\n" + material.wrap("附件说明", "\n".join(
                     f"- [{x['kind']}] {x['label']}: `{x['path']}`" for x in items
-                )
+                ))
         except Exception:
             pass
     return (t["context"] + media_block + rules.prompt_block(t["project"]) + "\n\n---\n"
-            + SYSTEM_RULES.format(workspace_rules=workspace_rules(t), env_rules=env_rules(t)))
+            + SYSTEM_RULES.format(workspace_rules=workspace_rules(t), env_rules=env_rules(t))
+            + "\n" + material.declaration())
 
 
 def env_rules(t):
-    return INPLACE_ENV_RULES if is_inplace(t) else WORKTREE_ENV_RULES.format(repo=t["repo"])
+    if is_inplace(t):
+        return archive.env_rules("inplace", t.get("project"))
+    return archive.env_rules("worktree", t.get("project")).replace("{repo}", t["repo"])
 
 
 def inplace_rules(t):
@@ -1071,6 +1063,7 @@ def claude_cmd(t, prompt, resume=None, claude_json=None):
     claude_bin = platform_compat.find_executable("claude") or "claude"
     git_ro = ("status", "diff", "log", "show", "grep", "blame", "ls-files", "rev-parse", "branch --show-current")
     git_w = ("add", "commit", "rm", "mv")
+    res_dir = archive.resource_path(t.get("project"))      # 资源库在主仓库里的目录，是项目档案里的配置
     allowed = ["Read", "Grep", "Glob", "LS", "TodoWrite",
                f"Edit(//{wt_posix}/**)", f"Write(//{wt_posix}/**)", f"MultiEdit(//{wt_posix}/**)",
                "Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)",
@@ -1078,7 +1071,8 @@ def claude_cmd(t, prompt, resume=None, claude_json=None):
                *[f"Bash(git -C {w} {c}:*)" for w in path_forms(wt) for c in (*git_ro, *git_w)],
                "Bash(ls:*)", "Bash(find:*)", "Bash(grep:*)", "Bash(rg:*)", "Bash(cat:*)", "Bash(head:*)",
                "Bash(tail:*)", "Bash(wc:*)", "Bash(diff:*)",
-               *[f"Bash(git -C {t['repo']}/Res {c}:*)" for c in ("log", "show", "diff", "ls-tree", "grep", "cat-file", "rev-parse")],
+               *[f"Bash(git -C {t['repo']}/{res_dir} {c}:*)" for c in ("log", "show", "diff", "ls-tree", "grep", "cat-file", "rev-parse")
+                 if res_dir],
                "mcp__jira__jira_get_issue", "mcp__jira__jira_get_issue_images", "mcp__jira__jira_search",
                "mcp__jira__jira_download_attachments"]
     denied = ["Bash(git commit --no-verify:*)", "Bash(git commit -n:*)", "Bash(git push:*)", "Bash(git reset --hard:*)", "Bash(git checkout:*)", "Bash(git switch:*)",
@@ -1096,6 +1090,8 @@ def claude_cmd(t, prompt, resume=None, claude_json=None):
         denied += [f"Bash(git {c}:*)" for c in risky]
         denied += [f"Bash(git -C {w} {c}:*)" for w in path_forms(wt) for c in risky]
         for sub in submodule_paths(t["repo"]):
+            if archive.resource_writable(t.get("project")) and sub.replace("\\", "/").strip("/") == res_dir:
+                continue        # 项目档案里放开了改资源库的文件。只放开改文件：在资源库里提交仍然不放行
             sp = os.path.join(t["repo"], sub).replace("\\", "/").lstrip("/")
             denied += [f"Edit(//{sp}/**)", f"Write(//{sp}/**)", f"MultiEdit(//{sp}/**)"]
         mcp_names, extra, mcp_file = project_mcp_setup(t, cwd, claude_json)
@@ -1346,7 +1342,7 @@ def run_round(tid, prompt, resume, label):
                 t.pop("note", None)
                 save()
             return run_round(tid, f"引擎用 Roslyn 编译检查发现，你的改动引入了以下编译错误（只列改动后新增的，"
-                                  f"共 {len(cres.get('new_errors') or [])} 个）：\n{compilecheck.errors_text(cres)}\n\n"
+                                  f"共 {len(cres.get('new_errors') or [])} 个）：\n{material.wrap('构建日志', compilecheck.errors_text(cres))}\n\n"
                                   + ("（主仓库里用户没提交的改动也参与了这次编译；错误如果出在那些不是你改的文件里，不要去改它们，在 questions 里说明。）\n"
                                 if is_inplace(t) else "")
                              + "请修复并提交。规则不变，最后同样以 ```json 结论块结尾。",
@@ -1456,10 +1452,10 @@ def build_commit_ctx(t):
     if m.get("ok_sha"):
         ok, log = git(["log", "--oneline", "--no-merges", f'{m["ok_sha"]}..{m["sha"]}'], wt)
         parts.append(f'上次成功构建 #{m.get("ok_number")}（{m["ok_sha"][:8]}）→ 本次失败（{m["sha"][:8]}）之间的提交：\n'
-                     + (log[-4000:] if ok and log.strip() else "（取不到，可能上次成功的提交不在这个分支上）"))
+                     + (material.wrap("提交说明", log[-4000:]) if ok and log.strip() else "（取不到，可能上次成功的提交不在这个分支上）"))
     if m.get("sha") and t.get("base_sha") and t["base_sha"] != m["sha"]:
         ok, log = git(["log", "--oneline", f'{m["sha"]}..{t["base_sha"]}'], wt)
-        parts.append("失败之后远端分支又有了这些新提交（先检查是否已被修复）：\n" + (log[-3000:] if ok else ""))
+        parts.append("失败之后远端分支又有了这些新提交（先检查是否已被修复）：\n" + (material.wrap("提交说明", log[-3000:]) if ok else ""))
     return "\n\n" + "\n\n".join(parts) + "\n" + BUILD_RULES.format(log=m.get("log_path"))
 
 
@@ -1525,14 +1521,15 @@ def diagnose_build(tid, b):
         with lock:
             t["context"] = f"""Jenkins 构建失败，请修复。
 任务：{b["job"]} #{b["number"]}（{jurl}/{b["number"]}/）
-构建分支：{info["branch"]}    失败提交：{info["sha"]}    触发人：{b.get("by") or ""}
-构建参数：{json.dumps(info["params"], ensure_ascii=False)}
+构建分支：{info["branch"]}    失败提交：{info["sha"]}
 规则初判：{jenkins.CAT_NAMES[cat]}；失败阶段：{ex["stage"] or "未知"}
+
+触发人、构建参数、根因行和日志摘录（已去掉 Licensing / usbmuxd 等常态噪声）：
+""" + material.wrap("构建日志", f"""触发人：{b.get("by") or ""}
+构建参数：{json.dumps(info["params"], ensure_ascii=False)}
 根因行：{ex["root"] or "（规则没找到，需要你读日志判断）"}
 
-日志摘录（已去掉 Licensing / usbmuxd 等常态噪声）：
-{ex["excerpt"]}
-"""
+{ex["excerpt"]}""") + "\n"
             enqueue(t)
             save()
     except Exception as ex:
@@ -1644,8 +1641,8 @@ def diagnose_res(tid):
                             reply=f"资源已经在 {br} 分支上了，测试包出来后请验证一下。")
         with lock:
             t["context"] = (f"美术资源到达：项目 {t['project']}，分支 {br}。\n"
-                            + (f"触发消息（{m.get('chat')}）：{t['title']}\n" if m.get("ids") else "")
-                            + "\n引擎预检报告：\n" + m["report"] + "\n"
+                            + (("触发消息：\n" + material.wrap("群聊消息", f"会话：{m.get('chat')}\n{t['title']}") + "\n") if m.get("ids") else "")
+                            + "\n引擎预检报告：\n" + material.wrap("提交说明", m["report"]) + "\n"
                             + RES_RULES.format(repo=repo, old=rep.get("pointer"), new=rep.get("res_head")))
             enqueue(t)
             save()
@@ -1685,7 +1682,8 @@ def res_follow():
         ledger(t["id"], "res_update", True, f"美术库又有新提交 → {head[:9]}")
         if t["status"] == "review" and not t.get("applied"):
             res_bump(t, head, "追加资源")
-            feedback(t["id"], f"美术库在你检查之后又推了新提交，引擎已把 Res 指针更新到 {head[:9]}：\n{log}\n\n"
+            feedback(t["id"], f"美术库在你检查之后又推了新提交，引擎已把 Res 指针更新到 {head[:9]}：\n"
+                              f"{material.wrap('提交说明', log)}\n{material.reminder()}\n\n"
                               "请同样检查程序侧影响，最后同样以 ```json 结论块结尾。", raw=True, label="追加资源续查")
         else:
             with lock:
@@ -1765,7 +1763,8 @@ def applicable(t, a):
 
 def update_prompt(msgs, t=None):
     body = "\n".join(f'[{m.get("when", "")[5:16]}] {m.get("sender", "")}：{m.get("content", "")}' for m in msgs)
-    return ("你开始处理之后，群里围绕这个需求又有了新消息（可能补充、修改甚至推翻了之前的要求）：\n" + body +
+    return ("你开始处理之后，群里围绕这个需求又有了新消息（可能补充、修改甚至推翻了之前的要求）：\n"
+            + material.wrap("群聊消息", body) + "\n" + material.reminder() +
             f"\n\n请以最新结论为准，检查已有提交是否还符合要求：需要改就在{where(t or {})}接着改并提交，"
             "不需要改就说明理由。最后同样以 ```json 结论块结尾（reply_draft 要反映最新结论）。")
 
@@ -2255,13 +2254,15 @@ def redo(tid, text):
     return True, "已打回重做，Claude 正在原会话里接着改"
 
 
-JIRA_OPEN_STATUSES = {"开放", "open", "待办", "to do"}
-JIRA_REOPENED_STATUSES = {"重新打开", "reopened"}
+# Jira 的状态名、类型名、流转名是团队层的配置（初值在团队模板里，换一套工作流时改配置）。
+# 下面这些对象用的时候才读配置，用法和集合一样。
+JIRA_OPEN_STATUSES = archive.LazySet("jira.status.open")
+JIRA_REOPENED_STATUSES = archive.LazySet("jira.status.reopened")
 JIRA_STARTABLE_STATUSES = JIRA_OPEN_STATUSES | JIRA_REOPENED_STATUSES
-JIRA_IN_PROGRESS_STATUSES = {"处理中", "in progress"}
-JIRA_RESOLVED_STATUSES = {"已解决", "resolved"}
-JIRA_DONE_STATUSES = JIRA_RESOLVED_STATUSES | {"qa review", "已关闭", "closed", "done", "完成"}
-JIRA_BUG_TYPES = {"故障", "bug", "defect", "缺陷"}
+JIRA_IN_PROGRESS_STATUSES = archive.LazySet("jira.status.in_progress")
+JIRA_RESOLVED_STATUSES = archive.LazySet("jira.status.resolved")
+JIRA_DONE_STATUSES = JIRA_RESOLVED_STATUSES | archive.LazySet("jira.status.done_extra")
+JIRA_BUG_TYPES = archive.LazySet("jira.bug_types")
 
 
 def jira_call(method, path, body=None):
@@ -2297,7 +2298,7 @@ def _jira_pick_transition(transitions, target_statuses, name_pattern, exclude_pa
 
 def _jira_transition_payload(tr, issue_type=""):
     """按 transitions?expand=transitions.fields 只填必填且无默认值的字段。
-    BUB3/FOODF1/RM2 等工作流的「解决问题」没有 resolution 字段，多传会报错。"""
+    有的工作流的「解决问题」没有 resolution 字段，多传会报错。"""
     payload = {"transition": {"id": tr["id"]}}
     fields = {}
     missing = []
@@ -2369,15 +2370,15 @@ def jira_start_issue(key, allow_reopen=False, max_steps=3):
             break
         visited.add(cur_low)
         trs = jira_call("GET", f"/rest/api/2/issue/{key}/transitions?expand=transitions.fields").get("transitions") or []
-        tr = _jira_pick_transition(trs, JIRA_IN_PROGRESS_STATUSES, r"开始任务|开始处理|开始|Start\s*Progress|Start",
-                                   r"关闭|解决|重开|重新打开|Close|Resolve|Reopen")
+        tr = _jira_pick_transition(trs, JIRA_IN_PROGRESS_STATUSES, archive.pattern("jira.transition.start"),
+                                   archive.exclude("jira.transition.start_exclude"))
         if tr:
             jira_call("POST", f"/rest/api/2/issue/{key}/transitions", _jira_transition_payload(tr, issue_type))
             steps.append(tr.get("name") or "开始任务")
             break
         if allow_reopen and cur_low in JIRA_RESOLVED_STATUSES:
-            tr_reopen = _jira_pick_transition(trs, JIRA_REOPENED_STATUSES, r"重新打开|重开|Reopen",
-                                              r"关闭|解决|QA|Close|Resolve")
+            tr_reopen = _jira_pick_transition(trs, JIRA_REOPENED_STATUSES, archive.pattern("jira.transition.reopen"),
+                                              archive.exclude("jira.transition.reopen_exclude"))
             if not tr_reopen:
                 avail = "、".join(x.get("name") or "?" for x in trs) or "无"
                 return False, f"「{cur}」下未找到「重新打开」流转（可用：{avail}）"
@@ -2420,16 +2421,16 @@ def jira_resolve_issue(key, max_steps=3):
             break
         visited.add(cur_low)
         trs = jira_call("GET", f"/rest/api/2/issue/{key}/transitions?expand=transitions.fields").get("transitions") or []
-        tr = _jira_pick_transition(trs, JIRA_RESOLVED_STATUSES, r"已解决|解决问题|解决|Resolve",
-                                   r"重新打开|关闭|QA|Reopen|Close")
+        tr = _jira_pick_transition(trs, JIRA_RESOLVED_STATUSES, archive.pattern("jira.transition.resolve"),
+                                   archive.exclude("jira.transition.resolve_exclude"))
         if tr:
             jira_call("POST", f"/rest/api/2/issue/{key}/transitions", _jira_transition_payload(tr, issue_type))
             steps.append(tr.get("name") or "解决问题")
             break
         if cur_low in JIRA_STARTABLE_STATUSES:
             tr_start = _jira_pick_transition(trs, JIRA_IN_PROGRESS_STATUSES,
-                                             r"开始任务|开始处理|开始|Start\s*Progress|Start",
-                                             r"关闭|解决|重开|重新打开|Close|Resolve|Reopen")
+                                             archive.pattern("jira.transition.start"),
+                                             archive.exclude("jira.transition.start_exclude"))
             if not tr_start:
                 avail = "、".join(x.get("name") or "?" for x in trs) or "无"
                 raise RuntimeError(f"当前状态「{cur or '未知'}」下没找到「已解决」或「开始任务」流转（可用：{avail}）")
@@ -3038,7 +3039,8 @@ def check_waiting(groups, builder):
             a = {**a, **(a.get("merged") or {})}
             ok, text, _, _ = agent.call_claude(READY_PROMPT.format(
                 title=a.get("title") or "", summary=a.get("summary") or "", chat=w["chat"],
-                transcript=HOOKS["transcript_text"](msgs)[-12000:]), HOOKS.get("root") or HERE,
+                transcript=material.wrap("群聊讨论", HOOKS["transcript_text"](msgs)[-12000:]) + "\n" + material.brief()),
+                HOOKS.get("root") or HERE,
                 tools=False, timeout=240, purpose="ready")
             try:
                 v = json.loads(re.search(r"\{.*\}", text, re.S).group(0)) if ok else None
@@ -3075,7 +3077,7 @@ def dispatch_waiting(k, items, builder, final=None, confirmed=False):
         return False, "不是指派给我的需求"
     spec = builder(k, items)
     if final:
-        spec["context"] += "\n\n定稿研判给出的最终结论：" + final
+        spec["context"] += "\n\n定稿研判给出的最终结论：\n" + material.wrap("AI结论", final)
     ok, msg, tid = create_task("req", k, spec["title"], spec["project"], spec["repo"], spec["context"],
                                spec.get("meta"), auto=True, confirmed=confirmed)
     with lock:
@@ -3259,7 +3261,7 @@ def track_updates(groups):
             t.setdefault("updates", []).extend(msgs)
             status = t["status"]
             if status in ("queued", "awaiting", "diagnosing"):      # 还没开工：并进上下文，开工时 Claude 才看得到
-                t["context"] = (t.get("context") or "") + "\n\n派活后群里又有追加消息，以最新为准：\n" + lines
+                t["context"] = (t.get("context") or "") + "\n\n派活后群里又有追加消息，以最新为准：\n" + material.wrap("群聊消息", lines)
             elif status in ("running", "desktop") or (status == "review" and not t.get("applied")):
                 t.setdefault("pending_updates", []).extend(msgs)
             save()

@@ -14,6 +14,7 @@ import time
 import uuid
 
 import autorun
+import handback
 import platform_compat
 
 STATE_FILE = os.path.join(platform_compat.default_data_dir(), "deskwork.json")
@@ -168,6 +169,8 @@ def step(i):
     if busy:
         i["active_ts"] = time.time()
     quiet = not busy and time.time() - max(wrote, i.get("active_ts") or 0) >= QUIET_SECS
+    if quiet and handback.explicit_only() and not handback.handed(i):
+        quiet = False      # 只认交还：会话停下来不算处理完，等使用者点交还
     if quiet and HOOKS.get("still_open") and HOOKS["still_open"](i) is False:
         _drop_queued(i)
         _close(i, "已处理完")

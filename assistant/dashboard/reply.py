@@ -12,6 +12,8 @@ import json
 import subprocess
 
 import agent
+import material
+import replypolicy
 
 _sender_cache = {}  # message_id -> (senderId, sender)
 
@@ -82,15 +84,18 @@ def draft(items, ai, run_result, project, cwd, me):
 
 项目：{project or "未知"}
 原始消息：
-{msgs}
+{material.wrap("群聊消息", msgs) or "（无）"}
 
-AI 研判的需求：{json.dumps(ai or {}, ensure_ascii=False)[:1500]}
+AI 研判的需求：
+{material.wrap("AI结论", json.dumps(ai or {}, ensure_ascii=False)[:1500])}
 
 之前的 AI 深度分析（可能为空）：
-{(run_result or "")[:2500]}
+{material.wrap("AI结论", (run_result or "")[:2500]) or "（无）"}
 
 仓库 {cwd or "（未定位）"} 自需求提出以来的提交：
-{git_context(cwd, since) or "（无）"}
+{material.wrap("提交说明", git_context(cwd, since)) or "（无）"}
+
+{material.brief()}
 """
     ok, text, _sid, _cost = agent.call_claude(prompt, cwd or agent.HERE, tools=False, timeout=180, purpose="reply")
     if not ok:
@@ -110,7 +115,7 @@ def idem_key(mid, content):
 
 def send(target_mid, content, at, direct, dry_run=False):
     """返回 (ok, status, detail)。status：delivered / sent / unknown / failed / dry_run"""
-    body = content.strip()
+    body = replypolicy.mark(content.strip())      # 经助手发给别人的消息一律带标识（安全底线，没有开关）
     args = ["chat", "+messages-reply", "--message-id", target_mid, "--wait-delivery",
             "--idempotency-key", idem_key(target_mid, body), "--yes"]
     if direct:

@@ -1,0 +1,27 @@
+/* 指令页。标题、提示、错误沿用 x.css，这里只补指令页独有的 */
+.x-cm { display: flex; flex-direction: column; gap: 12px; }
+.x-cm-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.x-cm-top .select { width: auto; height: 30px; padding: 0 9px; font-size: 12px; min-width: 130px; }
+.x-cm-top .x-cm-box { flex: 1; min-width: 200px; height: 30px; padding: 0 10px; font-size: 12.5px; }
+.x-cm-body { display: flex; flex-direction: column; gap: 8px; }
+.x-cm-card { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 9px; }
+.x-cm-title { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; font-size: 13px; font-weight: 650; }
+.x-cm-state { flex: none; font-size: 11.5px; font-weight: 500; color: var(--ink-3); white-space: nowrap; }
+.x-cm-done { color: var(--green); }
+.x-cm-failed { color: var(--red); }
+.x-cm-waiting_confirm { color: var(--amber); }
+.x-cm-step { display: flex; align-items: flex-start; gap: 10px; padding: 7px 8px; border-radius: 7px; font-size: 12.5px; }
+.x-cm-step.x-cm-here { background: var(--surface-hover); }
+.x-cm-no { flex: none; width: 18px; color: var(--ink-3); text-align: right; }
+.x-cm-stepmain { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; word-break: break-word; }
+.x-cm-gate { font-size: 11.5px; color: var(--amber); }
+.x-cm-st { flex: none; font-size: 11.5px; color: var(--ink-3); white-space: nowrap; }
+.x-cm-st-ok { color: var(--green); }
+.x-cm-st-failed { color: var(--red); }
+.x-cm-btns { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.x-cm-askrow { display: flex; align-items: center; gap: 10px; }
+.x-cm-askrow .select, .x-cm-askrow .input { width: auto; min-width: 180px; height: 28px; padding: 0 8px; font-size: 12px; }
+.x-cm-line { display: flex; align-items: baseline; gap: 12px; padding: 6px 8px; border: none; border-radius: 6px; background: none; color: var(--ink); font-size: 12.5px; text-align: left; cursor: pointer; }
+.x-cm-line:hover { background: var(--surface-hover); }
+.x-cm-line .x-note { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.x-cm-op { padding: 7px 0; border-bottom: 1px solid var(--border); }

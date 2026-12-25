@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 
 import agent
 import autorun
+import material
 
 SETTLE_MIN = 5
 SCAN_EVERY = 300
@@ -105,10 +106,11 @@ def prev_block(p):
         return ""
     fin = p.get("final") or {}
     _, patch = autorun.git(["log", "-p", "--no-merges", "-n", "5", p.get("kept_branch") or p["branch"]], p["repo"]) if p.get("branch") else (False, "")
-    return ("\n上次自主任务（" + p["id"] + "）的处理：\n"
+    return ("\n上次自主任务（" + p["id"] + "）的处理：\n" + material.wrap(
+            "AI结论",
             f"- 结论：{fin.get('summary') or ''}\n- 改动点：" + "；".join(fin.get("changes") or []) + "\n"
             f"- 提交：\n{(p.get('commits') or '').strip()[:800]}\n"
-            + (f"- 上次的 diff（节选）：\n```diff\n{patch[:6000]}\n```\n" if patch else ""))
+            + (f"- 上次的 diff（节选）：\n```diff\n{patch[:6000]}\n```\n" if patch else "")) + "\n")
 
 
 REWORK_RULES = """
@@ -128,15 +130,15 @@ def build_context(key, issue, ro, mine, qa, atts, dmsgs, prev):
     spec = HOOKS["build_jira_ctx"](key, [item])
     ctx = spec["context"] + f"\n\n## 打回信息\n{who} 在 {at[5:16]} 把这个单打回（上次解决：{(resolved_at or '?')[5:16]}）。\n"
     if qa:
-        ctx += "打回前后的评论：\n" + "\n".join(f'- [{c["when"][5:16]}] {c["who"]}：{c["body"][:800]}' for c in qa) + "\n"
+        ctx += "打回前后的评论：\n" + material.wrap("打回意见", "\n".join(f'- [{c["when"][5:16]}] {c["who"]}：{c["body"][:800]}' for c in qa)) + "\n"
     else:
         ctx += "Jira 上没有写打回意见（可能在钉钉里说的，见下方钉钉消息；或看附件）。\n"
     if atts:
-        ctx += "打回后新增的附件：" + "、".join(f'{a["name"]}（{a["who"]}）' for a in atts) + "\n"
+        ctx += "打回后新增的附件：\n" + material.wrap("附件说明", "、".join(f'{a["name"]}（{a["who"]}）' for a in atts)) + "\n"
     if dmsgs:
-        ctx += f"{who} 同期在钉钉发给我的消息（可能和这个单有关，自行判断）：\n" + "\n".join(dmsgs) + "\n"
+        ctx += f"{who} 同期在钉钉发给我的消息（可能和这个单有关，自行判断）：\n" + material.wrap("群聊消息", "\n".join(dmsgs)) + "\n"
     if mine:
-        ctx += f"\n我上次的修复说明（{mine['when'][5:16]}）：\n{mine['body'][:1500]}\n"
+        ctx += f"\n我上次的修复说明（{mine['when'][5:16]}）：\n" + material.wrap("工单字段", mine['body'][:1500]) + "\n"
     ctx += prev_block(prev) + REWORK_RULES
     spec.update(context=ctx, title=f"【返工】{spec['title']}")
     spec["meta"] = {**(spec.get("meta") or {}), "reopen": {"who": who, "at": at, "assign_back": ro[3], "prev": prev and prev["id"],
@@ -256,7 +258,8 @@ def judge_req(t, msgs):
             return
     lines = "\n".join(f'[{m["when"][5:16]}] {m["sender"]}：{m["content"][:300]}' for m in msgs)
     ok, out, _, cost = agent.call_claude(JUDGE_PROMPT.format(me=HOOKS["me_name"](), title=t["title"],
-                                                             summary=(t.get("final") or {}).get("summary") or "", lines=lines),
+                                                             summary=(t.get("final") or {}).get("summary") or "",
+                                                             lines=material.wrap("群聊消息", lines) + "\n" + material.brief()),
                                          autorun.HERE, tools=False, timeout=120, purpose="reopen")
     m = re.search(r"\{.*\}", out or "", re.S)
     try:
@@ -267,7 +270,8 @@ def judge_req(t, msgs):
     if not r.get("rework"):
         return
     eid = f'req:{t["id"]}:{msgs[-1]["message_id"]}'
-    ctx = (t["context"] + "\n\n## 返工\n上次已经处理完并回复了群里，之后群里又说：\n" + lines + f"\n\n要改的：{r.get('ask') or ''}\n"
+    ctx = (t["context"] + "\n\n## 返工\n上次已经处理完并回复了群里，之后群里又说：\n" + material.wrap("群聊消息", lines)
+           + "\n\n要改的（返工研判的概括）：\n" + (material.wrap("AI结论", r.get('ask') or '') or "（无）") + "\n"
            + prev_block(t) + REWORK_RULES.replace("jira_comment 用「【返工处理说明】」开头", "reply_draft 先说明这次针对反馈改了什么"))
     spec = {"title": "【返工】" + t["title"], "project": t["project"], "repo": t["repo"], "context": ctx,
             "meta": {**t["meta"], "ids": list(t["meta"].get("ids") or []), "reopen": {"who": msgs[-1]["sender"], "at": msgs[-1]["when"],

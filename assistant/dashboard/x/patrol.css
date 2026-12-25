@@ -1,0 +1,22 @@
+/* 巡检页。标题、提示、链接沿用 x.css，这里只补巡检页独有的 */
+.x-pt { display: flex; flex-direction: column; gap: 12px; }
+.x-pt-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.x-pt-head .select { width: auto; height: 28px; padding: 0 9px; font-size: 12px; min-width: 160px; max-width: 100%; }
+.x-pt-sum { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+.x-pt-state { font-size: 13px; font-weight: 650; }
+.x-pt-warn { padding: 6px 10px; border-radius: 6px; background: var(--amber-bg); border: 1px solid var(--amber-bd); color: var(--amber); font-size: 12px; }
+.x-pt-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; padding: 9px 0; border-bottom: 1px solid var(--border); }
+.x-pt-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.x-pt-title { font-size: 12.5px; word-break: break-word; }
+.x-pt-key { margin-right: 8px; font-weight: 600; color: var(--ink-2); white-space: nowrap; }
+.x-pt-meta { font-size: 11px; color: var(--ink-3); }
+.x-pt-why { font-size: 11.5px; line-height: 1.5; color: var(--ink-2); word-break: break-word; }
+.x-pt-ok { font-size: 11.5px; color: var(--green); }
+.x-pt-ctl { flex: none; display: flex; align-items: center; gap: 8px; }
+.x-pt-ctl .select { width: auto; height: 28px; padding: 0 8px; font-size: 12px; max-width: 190px; }
+.x-pt-ctl .x-link { flex: none; white-space: nowrap; }
+.x-pt-ctl .input { width: 110px; height: 28px; padding: 0 8px; font-size: 12px; }
+.x-pt-foot { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding-top: 8px; }
+@media (max-width: 760px) {
+  .x-pt-row { flex-direction: column; gap: 6px; }
+}

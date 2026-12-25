@@ -11,7 +11,8 @@
     "dist:mac": "electron-builder --mac",
     "dist:win": "electron-builder --win",
     "dist": "electron-builder -m -w",
-    "test": "node --test 'test/**/*.test.js'",
+    "test": "node --test \"test/**/*.test.js\"",
+    "test:assistant": "node scripts/test-assistant.js",
     "release:manifest": "node scripts/make-update-manifest.js"
   },
   "engines": {
