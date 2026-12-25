@@ -7,8 +7,10 @@ const fs = require('node:fs');
 const { app, BrowserWindow, dialog, shell, ipcMain, net, safeStorage, screen, Notification: ElectronNotification } = require('electron');
 const { fixProcessEnv } = require('../lib/shell-env');
 const oauth = require('../lib/oauth');
+const bookmarksLib = require('../lib/bookmarks');
 const { createAppUpdater } = require('./updater');
 const { createAssistantHost } = require('./assistant-host');
+const { startVolumeGuard } = require('./volume-guard');
 
 if (app) app.setName('CSM');
 
@@ -223,6 +225,8 @@ ipcMain.handle('assistant:widget-open-console', () => assistantHost ? assistantH
 ipcMain.handle('assistant:widget-refresh', () => assistantHost ? assistantHost.refreshWidgetNow() : { online: false, total: 0 });
 ipcMain.handle('assistant:pick-folder', (_e, startDir) => assistantHost ? assistantHost.pickFolder(startDir) : { cancelled: true });
 ipcMain.handle('assistant:csm-projects', () => getCsmProjectList());
+ipcMain.handle('assistant:add-bookmark', (_e, item) =>
+  bookmarksLib.addFromAssistant(path.join(DATA_DIR, 'bookmarks.json'), item, getCsmProjectList()));
 
 function setupUpdater() {
   appUpdater = createAppUpdater({
@@ -317,6 +321,9 @@ async function start() {
   if (migrated) console.log(`[app] migrated data from ${LEGACY_DATA_DIR}`);
   const envOk = fixProcessEnv();
   console.log(`[app] version ${app.getVersion()}, data dir ${DATA_DIR}, shell env ${envOk ? 'loaded' : 'fallback'}`);
+  if (startVolumeGuard({ logFile: path.join(DATA_DIR, 'logs', 'main.log') })) {
+    console.log(`[app] running from a non-system volume (${process.execPath}), volume guard started`);
+  }
 
   const credentialsPath = await resolveCredentials();
   if (!credentialsPath) return app.quit();

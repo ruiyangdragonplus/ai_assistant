@@ -24,6 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import agent
 import material
+import handling
 import refine
 import learning
 import weekly
@@ -50,6 +51,8 @@ import jenkins
 import archive
 import attribution
 import extend
+import worktime
+import favorites
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -326,9 +329,69 @@ def res_requirement(verdict, project):
             "title": f"{project} 美术资源到达接力".strip(), "action": RES_ACTION, "summary": RES_ACTION}
 
 
+FOLD_MIN = 30      # 同一会话里相隔不超过这么久的消息，算同一段讨论
+
+
+def fold_asks(reqs):
+    """同一段讨论只问我一次。AI 拿不准的消息（ask）不再各自成一条待确认：
+    - 同一段讨论里已经有确定的需求：并进那条需求，当作它的后续消息；
+    - 我已经确认过「不是我的」：后面拿不准的跟着算不是，不再问；
+    - 前面也是拿不准的：连成一组，只问一次，我答了之后整组跟着走。
+    只动拿不准的消息；AI 有把握的需求不受影响，仍然各自成条。"""
+    fmt = "%Y-%m-%d %H:%M:%S"
+
+    def ts(r):
+        try:
+            return datetime.strptime((r.get("when") or "")[:19], fmt).timestamp()
+        except ValueError:
+            return None
+
+    def settle(r, state, root):
+        if state == "req":
+            r.update(req_root=root, show=True, ask=False, folded="req")
+        else:
+            r.update(show=False, ask=False, folded="no")
+        r.pop("ask_follow", None)
+        r.pop("ask_more", None)
+
+    by_conv = {}
+    for r in sorted(reqs, key=lambda r: r.get("when") or ""):
+        # 多项目共用的群（播报群、反馈群）里，不同项目的消息不是同一段讨论，各算各的
+        if r.get("conversation_id") and ts(r) is not None:
+            by_conv.setdefault((r["conversation_id"], r.get("project") or ""), []).append(r)
+    for items in by_conv.values():
+        cur = None
+        for r in items:
+            st = "no" if r.get("override") is False else None if r.get("handled") else \
+                "ask" if r.get("ask") else "req" if r.get("show") else None
+            if st is None:
+                continue
+            t = ts(r)
+            near = cur is not None and t - cur["last"] <= FOLD_MIN * 60
+            if st == "ask" and near and cur["state"] != "ask":
+                settle(r, cur["state"], cur["root"])
+                cur["last"] = t
+                continue
+            if st == "ask" and near:
+                r.update(req_root=cur["root"], show=cur["show"], ask_follow=cur["head"])
+                cur["chain"].append(r)
+                cur["chain"][0]["ask_more"] = len(cur["chain"]) - 1
+                cur["last"] = t
+                continue
+            if st == "ask":
+                cur = {"state": "ask", "root": r.get("req_root") or r["message_id"], "head": r["message_id"],
+                       "show": bool(r.get("show")), "last": t, "chain": [r]}
+                continue
+            if near and cur["state"] == "ask":          # 先拿不准、后面才有定论：前面那几条跟着定论走
+                for a in cur["chain"]:
+                    settle(a, st, r.get("req_root") or r["message_id"])
+            cur = {"state": st, "root": r.get("req_root") or r["message_id"], "last": t, "chain": []}
+
+
 def collect_messages():
     state = load_json(STATE, {"handled": {}})
     overrides = state.get("override", {})
+    handle_ov = state.get("handle_override") or {}
     verdicts, _ = refine.snapshot()
     known = {p["name"].lower(): p["name"] for p in all_projects()}
     since = (datetime.now() - timedelta(days=refine.LOOKBACK_DAYS)).strftime("%Y-%m-%d")
@@ -389,6 +452,12 @@ def collect_messages():
                         e["req_root"] = wave[0]
                     res_waves[key] = (e["req_root"], when)
             reqs.append(e)
+    fold_asks(reqs)
+    for e in reqs:
+        # 处理方式跟着整条需求走：我改过的优先，其次是研判给根消息的
+        # 资源到达要更新指针、检查程序侧，固定按开发处理，除非我自己改过
+        e.update(handle=handling.effective(e["req_root"], verdicts, handle_ov) if e["req_root"] in handle_ov or not e.get("res")
+                 else "dev", handle_set=e["req_root"] in handle_ov)
     reqs.sort(key=lambda r: r["when"], reverse=True)
     reqs.sort(key=lambda r: (1 if r.get("handled") else 0, 0 if r.get("mentioned") else 1))
     set_part("requirements", reqs[:300])
@@ -947,6 +1016,7 @@ def group_todos(todos):
             "overdue": g["overdue"],
             "date_range": date_range,
             "items": g["items"],
+            "worktime": list(dict.fromkeys(i["worktime"] for i in g["items"] if i.get("worktime"))),
         })
     out.sort(key=lambda x: (-int(x["overdue"]), -x["count"], x["title"]))
     return out
@@ -969,6 +1039,7 @@ def dws_loop():
                 todos.append({"subject": t.get("subject"), "taskId": t.get("taskId"), "priority": t.get("priority"),
                               "due": datetime.fromtimestamp(due / 1000).strftime("%m-%d %H:%M") if due else "",
                               "overdue": bool(due and due / 1000 < time.time())})
+            worktime.attach(todos)
             set_part("todos", todos)
             with lock:
                 data["todo_groups"] = group_todos(todos)
@@ -1108,6 +1179,19 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200 if ok else 404, json.dumps(res, ensure_ascii=False))
         if path_only == "/api/workprofile":
             return self.send(200, json.dumps(workprofile_payload(), ensure_ascii=False))
+        if path_only == "/api/worktime":
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            res = worktime.detail((qs.get("id") or [""])[0])
+            return self.send(200 if res else 404, json.dumps(res or {"msg": "找不到这张表单"}, ensure_ascii=False))
+        if path_only == "/favorites.js":
+            with open(os.path.join(HERE, "favorites.js"), "rb") as f:
+                return self.send(200, f.read(), "application/javascript; charset=utf-8")
+        if path_only == "/api/favorites":
+            return self.send(200, json.dumps(favorites.payload(), ensure_ascii=False))
+        if path_only == "/api/favorites/detail":
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            ok, res = favorite_detail((qs.get("id") or [""])[0])
+            return self.send(200 if ok else 404, json.dumps(res, ensure_ascii=False))
         if path_only == "/api/learning":
             return self.send(200, json.dumps(learning.payload(), ensure_ascii=False))
         if path_only == "/api/identity":
@@ -1241,9 +1325,12 @@ class Handler(BaseHTTPRequestHandler):
                 payload["build_groups"] = [g for g in (data.get("build_groups") or []) if keep_strict(g.get("project"))]
                 payload["repos"] = [r for r in (data.get("repos") or []) if keep_strict(r.get("project"))]
                 payload["releases"] = [r for r in (data.get("releases") or []) if keep_strict(r.get("project"))]
+                payload["worktime"] = worktime.payload()
+                payload["favorites"] = favorites.brief()
                 payload["now"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 payload["monitor_alive"] = monitor_alive()
                 payload["agent_runs"] = agent.snapshot_runs()
+                payload["verify_runs"] = handling.snapshot()
                 apl = autorun.payload()
                 today_s = datetime.now().strftime("%Y-%m-%d")
                 f_tasks = [t for t in (apl.get("tasks") or []) if keep_strict(t.get("project"))]
@@ -1368,6 +1455,12 @@ class Handler(BaseHTTPRequestHandler):
                 refine.learn(force=True)
                 return self.send(200, json.dumps({"ok": True, **learning.payload()}, ensure_ascii=False))
             return self.send(400, '{"ok":false,"msg":"未知操作"}')
+        if path_only == "/api/favorites":
+            ok, msg = favorites.act(body)
+            return self.send(200 if ok else 400, json.dumps({"ok": ok, "msg": msg}, ensure_ascii=False))
+        if path_only == "/api/worktime":
+            ok, msg = worktime.api(body)
+            return self.send(200 if ok else 400, json.dumps({"ok": ok, "msg": msg}, ensure_ascii=False))
         if path_only == "/api/workprofile":
             ok, msg = workprofile_action(body)
             return self.send(200 if ok else 400, json.dumps({"ok": ok, "msg": msg, **workprofile_payload()},
@@ -1572,6 +1665,12 @@ class Handler(BaseHTTPRequestHandler):
             threading.Thread(target=refine.learn, args=(True,), daemon=True).start()  # 纠正立即进先例库与规则
             collect_messages()
             return self.send(200, '{"ok":true}')
+        if self.path == "/api/req_handle":
+            ok, msg = set_req_handle(str(body.get("id") or ""), body.get("value"))
+            return self.send(200 if ok else 400, json.dumps({"ok": ok, "msg": msg}, ensure_ascii=False))
+        if self.path == "/api/req_verify":
+            ok, msg = start_verify(body.get("ids") or [])
+            return self.send(200 if ok else 400, json.dumps({"ok": ok, "msg": msg}, ensure_ascii=False))
         if self.path in ("/api/reply/prepare", "/api/reply/draft", "/api/reply/send"):
             ok, res = reply_api(self.path.rsplit("/", 1)[1], body)
             return self.send(200 if ok else 400, json.dumps(res, ensure_ascii=False))
@@ -1757,6 +1856,22 @@ def promise_detail(pid, before=8, after=30):
     pre, cur, post = msgs[max(0, idx - before):idx], msgs[idx], msgs[idx + 1:]
     omitted = max(0, len(post) - after)      # 等得越久越关心最近说了什么，所以略去的是中间靠前的
     return True, {"ok": True, "item": it, "messages": talk_rows(pre + [cur] + post[omitted:], cur), "omitted": omitted}
+
+
+def favorite_detail(fid, before=8, after=12):
+    """收藏的详情：来源消息和当时的前后对话。消息日志已清理的，用收藏时存下的正文补上"""
+    it = favorites.get(fid)
+    if not it:
+        return False, {"ok": False, "msg": "找不到这条收藏"}
+    src = it["source"]
+    if not src.get("conversation_id"):
+        return True, {"ok": True, "item": it, "messages": [], "omitted": 0, "later": 0}
+    msgs, idx = message_context(src["conversation_id"], src["message_ids"][0], src["when"], src["sender"], it["snapshot"])
+    post = msgs[idx + 1:]
+    rows = talk_rows(msgs[max(0, idx - before):idx + 1] + post[:after], msgs[idx])
+    for m in rows:           # 文档卡片的正文是一长串带参数的链接，整理成能读的
+        m["content"] = re.sub(r"\[图片\]\s*", "", favorites.plain(m["content"], 5000)).strip()
+    return True, {"ok": True, "item": it, "messages": rows, "omitted": 0, "later": max(0, len(post) - after)}
 
 
 def req_detail(mid, before=12, after=20):
@@ -2015,6 +2130,42 @@ def start_agent(ids):
     project = lead.get("project") or ""
     ok = agent.run_agent(lead["message_id"], lead, items[1:20], project, repo_path_of(project), ME_NAME)
     return ok, "已开始分析" if ok else "正在分析中"
+
+
+def set_req_handle(root, value):
+    """我在面板上改一条需求的处理方式；value 为空表示改回研判给的。改动立即进先例。"""
+    if not root:
+        return False, "缺少需求 id"
+    mode = handling.normalize(value)
+    if value not in (None, "") and not mode:
+        return False, "不认识的处理方式"
+    st = load_json(STATE, {"handled": {}})
+    ov = st.setdefault("handle_override", {})
+    if mode:
+        ov[root] = mode
+    else:
+        ov.pop(root, None)
+    save_json(STATE, st)
+    refine.workprofile.invalidate()
+    threading.Thread(target=refine.learn, args=(True,), daemon=True).start()
+    collect_messages()
+    return True, f"已改为「{handling.MODES[mode]}」" if mode else "已改回 AI 的判断"
+
+
+def start_verify(ids):
+    """查证后回复：在项目里只读查清对方问的事，产出结论、依据和回复草稿。ids 是同一条需求的消息 id"""
+    with lock:
+        reqs = {r["message_id"]: r for r in data.get("requirements", [])}
+    items = [reqs[i] for i in ids if i in reqs]
+    if not items:
+        return False, "找不到这条需求"
+    root = items[0].get("req_root") or items[0]["message_id"]
+    items = sorted(items, key=lambda r: r.get("when") or "")
+    lead = next((r for r in items if r["message_id"] == root), items[-1])
+    project = lead.get("project") or ""
+    msgs, _ = req_discussion(items)
+    return handling.start(root, lead, [i for i in items if i is not lead][:20], project, repo_path_of(project), me_name(),
+                          transcript_text(msgs) if msgs else "")
 
 
 def desk_takeover(source, ref):
@@ -2276,6 +2427,7 @@ def req_ctx(root, items):
                    "前面被否定的方案不要做）：\n" + material.wrap("群聊讨论", transcript_text(msgs)))
     if any(i.get("res") for i in items):
         prompt += RES_HINT
+    prompt += handling.context_block(handling.get(root))
     a = lead.get("ai") or {}
     a = {**a, **(a.get("merged") or {})}
     ids = [lead["message_id"]] + [i["message_id"] for i in items if i is not lead]
@@ -2519,12 +2671,16 @@ extend.bind(snapshot=lambda: snapshot(), my_projects=lambda: my_projects(), all_
 
 def main():
     agent.load_runs()
+    worktime.init(me_name=me_name, snapshot=snapshot, jira_search=jira_search, project_of=project_of,
+                  my_projects=my_projects, repos=discover_repos, dws_json=dws_json)
     for fn in (messages_loop, jira_loop, repos_loop, releases_loop, dws_loop):
         threading.Thread(target=fn, daemon=True).start()
     refine.PROJECTS = my_projects
     refine.PROJECT_OF = msg_project
     refine.ALIASES = lambda: [(p["name"], p.get("aliases") or []) for p in all_projects()]
     refine.OVERRIDES = lambda: load_json(STATE, {}).get("override") or {}
+    refine.HANDLE_OVERRIDES = lambda: load_json(STATE, {}).get("handle_override") or {}
+    handling.load()
     refine.CONTEXT = lambda: {"state": load_json(STATE, {}), "tasks": list((autorun.S.get("tasks") or {}).values())}
     threading.Thread(target=refine.loop, daemon=True).start()
     threading.Thread(target=weekly.sync_loop, args=(WEEKLY_CFG,), daemon=True).start()
@@ -2549,6 +2705,9 @@ def main():
     promises.init(me_name=me_name, recent_messages=recent_messages, chat_transcript=chat_transcript,
                   ledger=autorun.ledger, send_card=cardapprove.send_promise,
                   send_wait_card=cardapprove.send_wait_card, send_nudge=send_nudge)
+    favorites.init(me_name=lambda: "" if me_name() == "我" else me_name(), profile=refine.profile_text, confirmed=refine.workprofile.confirmed,
+                   my_projects=my_projects, projects_in=projects_in, aliases=refine.ALIASES, config=lambda: refine._cfg,
+                   ledger=autorun.ledger, add_reminder=extras.add_reminder)
     extend.start()
     port = int(os.environ.get("CSM_ASSISTANT_PORT") or CFG.get("port") or 8787)
     try:
