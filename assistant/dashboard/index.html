@@ -239,6 +239,8 @@ a:hover { text-decoration: underline; }
 .kpi .klbl { font-size: 11px; color: var(--ink-3); }
 .kpi .kval { font-size: 20px; font-weight: 650; letter-spacing: -0.02em; font-family: "IBM Plex Mono", "SF Mono", monospace; font-variant-numeric: tabular-nums; }
 .kpi .ksub { font-size: 11px; color: var(--ink-2); }
+.kpi .kval.hero { font-size: 30px; line-height: 1.15; font-weight: 700; color: var(--green); }
+.kpi .kval.hero small { margin-left: 6px; font-size: 12px; font-weight: 500; color: var(--ink-3); }
 
 /* Rows */
 .list { display: flex; flex-direction: column; }
@@ -250,6 +252,8 @@ a:hover { text-decoration: underline; }
 }
 .row:last-child { border-bottom: none; }
 .row:hover { background: var(--surface-hover); }
+.row.due-amber { box-shadow: inset 3px 0 0 var(--amber); background: linear-gradient(90deg, var(--amber-bg) 0%, transparent 65%); }
+.row.due-red { box-shadow: inset 3px 0 0 var(--red); background: linear-gradient(90deg, var(--red-bg) 0%, transparent 65%); }
 .row-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 4px; }
 .row-title { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; font-size: 13px; font-weight: 550; line-height: 1.4; }
 .row-desc { font-size: 12px; color: var(--ink-2); line-height: 1.48; word-break: break-word; }
@@ -716,9 +720,6 @@ pre.code {
             <div class="auth-strip" id="authStrip"></div>
             <div style="display:flex;gap:6px;flex-wrap:wrap">
               <button class="btn sm primary" onclick="openManualTask()">+ 手动派活</button>
-              <button class="btn sm" onclick="openResRelay()">资源接力</button>
-              <button class="btn sm" onclick="openRulesModal()">项目规则</button>
-              <button class="btn sm" onclick="openLedgerModal()">今日流水</button>
               <button class="btn sm warn" id="pauseBtn" onclick="togglePause()">暂停</button>
               <button class="btn sm danger" onclick="stopAll()">全部停止</button>
             </div>
@@ -934,7 +935,6 @@ const CAT_MAP = [
   ["req", "auto_req", "需求"],
   ["jira", "auto_jira", "Jira"],
   ["build", "auto_build", "构建"],
-  ["res", "auto_res", "资源"],
   ["reopen", "auto_reopen", "打回"],
 ];
 window.CAT_MAP = CAT_MAP;
@@ -1017,7 +1017,8 @@ document.addEventListener("keydown", e => {
     openPalette();
   }
   if (e.key === "Escape") {
-    if (!$("#projMore").hidden) closeProjMore(true);
+    if ($("#moreMenu").matches(":popover-open")) closeMore();      // 弹窗里开着「⋯」菜单时，先只收菜单
+    else if (!$("#projMore").hidden) closeProjMore(true);
     else closeModal();
   }
 });
@@ -1276,6 +1277,16 @@ function dueMin(dueStr) {
   const d = new Date(dueStr.replace(" ", "T"));
   return (d.getTime() - Date.now()) / 60000;
 }
+// 承诺 / 等待列表的到期警告：4 小时内到期标黄，已过期标红
+const DUE_SOON_MIN = 4 * 60;
+function dueWarn(dueStr) {
+  const m = dueMin(dueStr);
+  if (!(m <= DUE_SOON_MIN)) return { row: "", tag: "" };
+  const a = Math.abs(Math.round(m));
+  const span = a >= 1440 ? `${Math.floor(a / 1440)} 天` : a >= 60 ? `${Math.floor(a / 60)} 小时` : `${a} 分钟`;
+  const [cls, text] = m < 0 ? ["red", `已超时 ${span}`] : ["amber", `⚠ ${span}后到期`];
+  return { row: ` due-${cls}`, tag: `<span class="tag ${cls}">${text}</span>` };
+}
 
 function renderBadges() {
   const dec = buildDecideItems().length;
@@ -1363,6 +1374,22 @@ const detailMain = (o, inner) => `<div class="row-main open-detail" role="button
     onclick="openPromiseDetail('${esc(o.id)}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();openPromiseDetail('${esc(o.id)}')}">${inner}
     ${o.excerpt ? `<div class="row-quote">「${esc(o.excerpt)}」</div>` : ''}</div>`;
 const detailBtn = o => `<button class="btn sm" onclick="openPromiseDetail('${esc(o.id)}')">详情</button>`;
+// 「⋯」按钮：菜单内容放在紧跟着的 <template> 里，点开时由 openMore 取用。key 在页面内要唯一
+const moreHtml = (key, name, items, cls = "sm ") => `<button class="btn ${cls}more" data-more="${esc(key)}" title="更多操作" aria-label="${esc(name)} 更多操作" aria-haspopup="menu" aria-expanded="false" onclick="openMore(this)">⋯</button><template>${items.filter(Boolean).join("")}</template>`;
+// 承诺 / 等待事项的「⋯」菜单：列表、待你处理、详情弹窗共用一套，操作和叫法保持一致
+const promMore = (o, inModal = false) => {
+  const id = esc(o.id), act = (cls, js, label, tip) =>
+    `<button class="btn sm ${cls}" title="${tip}" onclick="${inModal ? 'closeModal();' : ''}${js}">${label}</button>`;
+  const items = o.dir === "in"
+    ? [o.mid && act("primary", `openNudge('${id}')`, "催一下", "引用原消息催办，发出前可以改内容"),
+       act("ok", `promAct('${id}','done')`, "已收到", "对方已经给了，移到已闭环记录"),
+       act("", `promAct('${id}','drop')`, "不用等了", "不再跟踪这件事")]
+    : [act("ok", `promAct('${id}','done')`, "已完成", "移到已闭环记录"),
+       act("", `promAct('${id}','snooze',60)`, "推迟 1 小时", "截止时间往后推 1 小时"),
+       o.project && act("primary", `promAi('${id}')`, "交给 AI", "派给 Claude 自主执行"),
+       act("", `promAct('${id}','drop')`, "不跟了", "不再跟踪这件事")];
+  return moreHtml((inModal ? "modal:" : "") + o.id, o.what, items, inModal ? "" : "sm ");
+};
 
 function renderOverview() {
   const dec = buildDecideItems();
@@ -1446,9 +1473,7 @@ function renderOverview() {
           <div class="row-title"><span class="tag ${m < 0 ? 'red' : 'amber'}">${m < 0 ? `承诺逾期 ${-m}m` : `${m}m 后到期`}</span><span>${esc(o.what)}</span></div>
           <div class="row-desc">对 ${esc(o.to)} · ${esc(o.chat || '')}</div>`)}<div class="row-acts">
           ${detailBtn(o)}
-          <button class="btn sm ok" onclick="promAct('${o.id}','done')">已完成</button>
-          <button class="btn sm" onclick="promAct('${o.id}','snooze',60)">+1h</button>
-          <button class="btn sm" onclick="promAct('${o.id}','drop')">不跟了</button>
+          ${promMore(o)}
         </div></div>`;
       }
       if (it.type === "wait") {
@@ -1457,8 +1482,7 @@ function renderOverview() {
           <div class="row-title"><span class="tag red">等待超时</span><span>${esc(o.what)}</span></div>
           <div class="row-desc">等 ${esc(o.to)} · 原定 ${shortTime(o.due)}</div>`)}<div class="row-acts">
           ${detailBtn(o)}
-          <button class="btn sm primary" onclick="openNudge('${o.id}')">催一下</button>
-          <button class="btn sm ok" onclick="promAct('${o.id}','done')">已收到</button>
+          ${promMore(o)}
         </div></div>`;
       }
       return `<div class="row"><div class="row-main">
@@ -1489,8 +1513,9 @@ function renderOverview() {
       ${asks.slice(0, 5).map(r => `<div class="row-desc" style="display:flex;gap:6px;align-items:center;margin-top:6px">
         <span style="flex:1;min-width:0;cursor:pointer" onclick="openReqDetail('${esc(r.message_id)}')">${r.project ? `<span class="tag">${esc(r.project)}</span>` : ''}${esc(r.chat)} · ${esc(r.sender)}：${esc((r.clean_content || '').slice(0, 70))}${(r.ai || {}).why ? ` <span class="mono" style="opacity:.7">（${esc(r.ai.why)}）</span>` : ''}</span>
         <button class="btn sm" title="看完整消息、前后对话和 AI 的判断" onclick="openReqDetail('${esc(r.message_id)}')">详情</button>
-        <button class="btn sm ok" onclick="overrideReq('${esc(r.message_id)}',true)">是我的</button>
-        <button class="btn sm ghost" onclick="overrideReq('${esc(r.message_id)}',false)">不是</button></div>`).join("")}
+        ${moreHtml("ask:" + r.message_id, "这条消息", [
+          `<button class="btn sm ok" title="确认是我的需求" onclick="overrideReq('${esc(r.message_id)}',true)">是我的</button>`,
+          `<button class="btn sm" title="不是我的需求，移到已否决" onclick="overrideReq('${esc(r.message_id)}',false)">不是我的</button>`])}</div>`).join("")}
     </div></div>` : "";
   if (!reqs.length) {
     $("#reqList").innerHTML = askHtml + `<div class="empty">暂无待处理的指派需求</div>`;
@@ -1542,12 +1567,14 @@ function renderOverview() {
         <div class="req-card-ft">
           <div class="req-card-meta">${esc(l.chat)} · ${esc(l.sender)}</div>
           <div class="req-card-acts">
-            ${autoBtn}
-            ${desk ? `<button class="btn sm" onclick="openDesk('${desk.id}')">桌面进度</button>` : `<button class="btn sm" title="在桌面版 Claude 里新建会话，预填这条需求的上下文，由你确认后自己动手处理；发送后这里会显示进度" onclick='handleReq(${JSON.stringify(ids)})'>桌面处理</button>`}
-            <button class="btn sm ok" onclick='openReply(${JSON.stringify(ids)})'>回复</button>
-            ${g.items.some(i => i.ask && i.override == null) ? `<button class="btn sm ok" title="确认是我的" onclick="overrideReq('${l.message_id}',true)">是我的</button>` : ''}
-            <button class="btn sm ghost" title="标记已处理" onclick='markHandled(${JSON.stringify(ids)},true)'>✓</button>
-            <button class="btn sm ghost" title="不是需求" onclick="overrideReq('${l.message_id}',false)">×</button>
+            <button class="btn sm" title="看完整消息、前后对话和 AI 的判断" onclick="openReqDetail('${esc(l.message_id)}')">详情</button>
+            ${moreHtml("req:" + l.message_id, ai.title || "这条需求", [
+              autoBtn,
+              desk ? `<button class="btn sm" onclick="openDesk('${desk.id}')">桌面进度</button>` : `<button class="btn sm" title="在桌面版 Claude 里新建会话，预填这条需求的上下文，由你确认后自己动手处理；发送后这里会显示进度" onclick='handleReq(${JSON.stringify(ids)})'>桌面处理</button>`,
+              `<button class="btn sm ok" title="引用原消息回复" onclick='openReply(${JSON.stringify(ids)})'>回复</button>`,
+              isAsk && `<button class="btn sm ok" title="确认是我的需求" onclick="overrideReq('${esc(l.message_id)}',true)">是我的</button>`,
+              `<button class="btn sm" title="已经处理完了，移到已处理" onclick='markHandled(${JSON.stringify(ids)},true)'>已处理</button>`,
+              `<button class="btn sm" title="不是需求，移到已否决" onclick="overrideReq('${esc(l.message_id)}',false)">不是需求</button>`])}
           </div>
         </div>
       </div>`;
@@ -1577,12 +1604,10 @@ function renderOverview() {
           <div class="row-desc">${esc(j.summary)}</div>
         </div><div class="row-acts">
           <button class="btn sm" onclick="openJiraDetail('${esc(j.key)}', false)">详情</button>
-          <button class="btn sm more" data-more="${esc(j.key)}" title="更多操作" aria-label="${esc(j.key)} 更多操作" aria-haspopup="menu" aria-expanded="false" onclick="openMore(this)">⋯</button>
-          <template>
-          ${autoBtn}
-          ${desk ? `<button class="btn sm" onclick="openDesk('${desk.id}')">桌面进度</button>` : `<button class="btn sm" title="在桌面版 Claude 里新建会话，预填这张工单的上下文，由你确认后自己动手处理；发送后这里会显示进度" onclick="handleJira('${esc(j.key)}')">桌面处理</button>`}
-          ${jiraInProgress(j) ? `<button class="btn sm ok" title="直接把 Jira 状态流转为「已解决」" onclick="resolveJira('${esc(j.key)}', moreBtn('${esc(j.key)}'))">已解决</button>` : ''}
-          </template>
+          ${moreHtml(j.key, j.key, [
+            autoBtn,
+            desk ? `<button class="btn sm" onclick="openDesk('${desk.id}')">桌面进度</button>` : `<button class="btn sm" title="在桌面版 Claude 里新建会话，预填这张工单的上下文，由你确认后自己动手处理；发送后这里会显示进度" onclick="handleJira('${esc(j.key)}')">桌面处理</button>`,
+            jiraInProgress(j) ? `<button class="btn sm ok" title="直接把 Jira 状态流转为「已解决」" onclick="resolveJira('${esc(j.key)}', moreBtn('${esc(j.key)}'))">已解决</button>` : ''])}
         </div></div>`;
       }).join("");
 
@@ -1591,14 +1616,12 @@ function renderOverview() {
   $("#promCount").textContent = proms.length;
   $("#promList").innerHTML = !proms.length
     ? `<div class="empty">无其他未闭环承诺</div>`
-    : proms.map(p => `<div class="row">${detailMain(p, `
+    : proms.map(p => { const warn = dueWarn(p.due); return `<div class="row${warn.row}">${detailMain(p, `
         <div class="row-title">${esc(p.what)}</div>
-        <div class="row-meta"><span>对 ${esc(p.to)}</span><span class="mono">截止 ${shortTime(p.due)}</span></div>`)}<div class="row-acts">
+        <div class="row-meta"><span>对 ${esc(p.to)}</span><span class="mono">截止 ${shortTime(p.due)}</span>${warn.tag}</div>`)}<div class="row-acts">
         ${detailBtn(p)}
-        <button class="btn sm ok" onclick="promAct('${p.id}','done')">完成</button>
-        <button class="btn sm" onclick="promAct('${p.id}','snooze',60)">+1h</button>
-        ${p.project ? `<button class="btn sm ghost" onclick="promAi('${p.id}')">AI</button>` : ''}
-      </div></div>`).join("");
+        ${promMore(p)}
+      </div></div>`; }).join("");
 
   // Promises closed fold
   const pClosed = ((D.promises || {}).closed || []).filter(p => !p.project || (isMyProj(p.project) && matchProj(p.project)));
@@ -1613,13 +1636,12 @@ function renderOverview() {
   $("#waitCount").textContent = waits.length;
   $("#waitList").innerHTML = !waits.length
     ? `<div class="empty">无其他等待事项</div>`
-    : waits.map(w => `<div class="row">${detailMain(w, `
+    : waits.map(w => { const warn = dueWarn(w.due); return `<div class="row${warn.row}">${detailMain(w, `
         <div class="row-title">${esc(w.what)}</div>
-        <div class="row-meta"><span>等 ${esc(w.to)}</span><span class="mono">期望 ${shortTime(w.due)}</span></div>`)}<div class="row-acts">
+        <div class="row-meta"><span>等 ${esc(w.to)}</span><span class="mono">期望 ${shortTime(w.due)}</span>${warn.tag}</div>`)}<div class="row-acts">
         ${detailBtn(w)}
-        <button class="btn sm" onclick="openNudge('${w.id}')">催办</button>
-        <button class="btn sm ok" onclick="promAct('${w.id}','done')">收到</button>
-      </div></div>`).join("");
+        ${promMore(w)}
+      </div></div>`; }).join("");
   const wClosed = ((D.waits || {}).closed || []).filter(w => !w.project || (isMyProj(w.project) && matchProj(w.project)));
   $("#waitClosedFold").hidden = !wClosed.length;
   $("#waitClosedSum").textContent = `已闭环记录（${wClosed.length}）`;
@@ -1951,8 +1973,8 @@ function renderMetrics() {
   const tt = m.today_tokens || {};
   const wCache = (wt.cache_read || 0) + (wt.cache_create || 0);
   $("#kpiGrid").innerHTML = `
-    <div class="kpi"><span class="klbl">今日花费 / 预算</span><span class="kval">$${m.today_cost.toFixed(2)}</span><span class="ksub">日限 $${m.daily_budget.toFixed(2)} · 近7日 $${m.week_cost.toFixed(2)}</span></div>
-    <div class="kpi"><span class="klbl">近 7 日 Token 消耗</span><span class="kval">${fmtTok(wt.total || 0)}</span><span class="ksub">今日 ${fmtTok(tt.total || 0)} · 入 ${fmtTok(wt.input)} / 出 ${fmtTok(wt.output)} / 缓 ${fmtTok(wCache)}</span></div>
+    <div class="kpi"><span class="klbl">今日 Token / 花费</span><span class="kval hero">${fmtTok(tt.total || 0)}<small>Token</small></span><span class="ksub">花费 $${m.today_cost.toFixed(2)} / 日限 $${m.daily_budget.toFixed(2)} · 近7日 $${m.week_cost.toFixed(2)}</span></div>
+    <div class="kpi"><span class="klbl">近 7 日 Token 消耗</span><span class="kval">${fmtTok(wt.total || 0)}</span><span class="ksub">入 ${fmtTok(wt.input)} / 出 ${fmtTok(wt.output)} / 缓 ${fmtTok(wCache)}</span></div>
     <div class="kpi"><span class="klbl">单任务平均 Token</span><span class="kval">${m.token_task_count ? fmtTok(m.avg_tokens_per_task || 0) : '—'}</span><span class="ksub">已采样 ${m.token_task_count || 0} 个任务 · 一次通过率 ${m.first_pass_rate === null ? '—' : m.first_pass_rate + '%'}</span></div>
     <div class="kpi"><span class="klbl">沉淀项目规则</span><span class="kval">${m.rules_count}</span><span class="ksub">打回自动提炼 · 审核样本 ${m.reviewed_total} 条</span></div>
   `;
@@ -2446,10 +2468,8 @@ async function openPromiseDetail(id) {
     ${it.evidence ? `<div class="field"><label>闭环依据</label><div style="font-size:12.5px;line-height:1.6">${esc(it.evidence)}</div></div>` : ''}
     <div class="field"><label>${it.mid ? '原消息与前后对话' : '来源'}</label>${talk ? `<div class="talk">${talk}</div>` : r.source_text ? `<div class="talk-msg current"><div class="row-meta">记录时写的描述</div><div class="talk-body">${esc(r.source_text)}</div></div>` : '<div class="empty">这条是手动记的，没有对应的钉钉消息</div>'}</div>
     ${nudges ? `<div class="field"><label>催办记录（${it.nudges.length}）</label><div class="talk">${nudges}</div></div>` : ''}`;
-  const act = (cls, js, label) => `<button class="btn ${cls}" onclick="closeModal();${js}">${label}</button>`;
-  const foot = !open ? `<button class="btn primary" onclick="closeModal()">关闭</button>`
-    : isIn ? `${act('', `promAct('${esc(it.id)}','drop')`, '不用等了')}${it.mid ? act('primary', `openNudge('${esc(it.id)}')`, '催一下') : ''}${act('ok', `promAct('${esc(it.id)}','done')`, '已收到')}`
-      : `${act('', `promAct('${esc(it.id)}','drop')`, '不跟了')}${act('', `promAct('${esc(it.id)}','snooze',60)`, '+1h')}${it.project && it.mid ? act('', `promAi('${esc(it.id)}')`, '交给 AI') : ''}${act('ok', `promAct('${esc(it.id)}','done')`, '已完成')}`;
+  const foot = open ? `${promMore(it, true)}<button class="btn" onclick="closeModal()">关闭</button>`
+    : `<button class="btn primary" onclick="closeModal()">关闭</button>`;
   replaceModal(`${isIn ? '等待' : '承诺'}详情 · ${it.to}`, body, foot, "wide");
 }
 
@@ -2941,7 +2961,9 @@ function openHandledDrawer() {
       <div class="row-desc">${esc((r.clean_content || '').slice(0, 140))}</div>
       ${taskBox}
       <div class="row-meta mono"><span>${esc(r.sender)}</span><span>${shortTime(r.when)}</span><span>处理于 ${esc(r.handled)}</span></div>
-    </div><div class="row-acts">${taskBtn}<button class="btn sm" onclick="markHandled(['${esc(r.message_id)}'],false);closeModal()">恢复</button></div></div>`;
+    </div><div class="row-acts"><button class="btn sm" onclick="openReqDetail('${esc(r.message_id)}')">详情</button>${moreHtml("done:" + r.message_id, reqTitle, [
+      taskBtn,
+      `<button class="btn sm" title="放回待处理需求" onclick="markHandled(['${esc(r.message_id)}'],false);closeModal()">恢复</button>`])}</div></div>`;
   }).join("") || `<div class="empty">暂无已处理需求</div>`, "", "wide");
 }
 
@@ -2950,7 +2972,8 @@ function openVetoDrawer() {
   openModal(`AI 判定非需求（${veto.length}）`, veto.slice(0, 30).map(r => `<div class="row"><div class="row-main">
     <div class="row-title"><span class="tag">${esc(r.chat)}</span><span>${esc(r.sender)}</span></div>
     <div class="row-desc">${esc((r.clean_content || '').slice(0, 120))}</div>
-  </div><div class="row-acts"><button class="btn sm" onclick="openReqDetail('${esc(r.message_id)}')">详情</button><button class="btn sm ok" onclick="overrideReq('${esc(r.message_id)}',true);closeModal()">其实是需求</button></div></div>`).join("") || `<div class="empty">暂无被否决消息</div>`, "", "wide");
+  </div><div class="row-acts"><button class="btn sm" onclick="openReqDetail('${esc(r.message_id)}')">详情</button>${moreHtml("veto:" + r.message_id, "这条消息", [
+    `<button class="btn sm ok" title="纠正为我的需求" onclick="overrideReq('${esc(r.message_id)}',true);closeModal()">其实是需求</button>`])}</div></div>`).join("") || `<div class="empty">暂无被否决消息</div>`, "", "wide");
 }
 
 function openJiraPool() {
@@ -3078,6 +3101,8 @@ function openPalette() {
     { lbl: "新建 AI 任务", act: () => openManualTask() },
     { lbl: "发起资源接力", act: () => openResRelay() },
     { lbl: "新建智能提醒", act: () => openReminderAdd() },
+    { lbl: "查看 / 编辑项目规则", act: () => openRulesModal() },
+    { lbl: "查看今日流水（AI 执行记录）", act: () => openLedgerModal() },
     { lbl: "检查连接与环境状态", act: () => { switchView("system"); runHealthCheck(); } },
     { lbl: "打开周报总结", act: () => window.CSM_ASSISTANT_SHELL ? window.CSM_ASSISTANT_SHELL.openWeeklyOverlay() : (location.href = "/weekly") },
     ...(D?.my_projects || []).map(p => ({ lbl: `筛选项目：${p}`, act: () => setProj(p) })),
@@ -3086,7 +3111,7 @@ function openPalette() {
     <div id="palList" class="list" style="margin-top:6px;max-height:300px;overflow:auto"></div>`, "", "narrow");
   const draw = q => {
     const hits = items.filter(x => !q || x.lbl.toLowerCase().includes(q.toLowerCase()));
-    $("#palList").innerHTML = hits.map((x, i) => `<button class="row" style="width:100%;border:none;border-bottom:1px solid var(--border);background:transparent;cursor:pointer;text-align:left" onclick="window._pal[${i}].act();closeModal()">${esc(x.lbl)}</button>`).join("");
+    $("#palList").innerHTML = hits.map((x, i) => `<button class="row" style="width:100%;border:none;border-bottom:1px solid var(--border);background:transparent;cursor:pointer;text-align:left" onclick="closeModal();window._pal[${i}].act()">${esc(x.lbl)}</button>`).join("");
     window._pal = hits;
   };
   draw("");

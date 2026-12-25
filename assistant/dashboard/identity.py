@@ -11,6 +11,7 @@ import os
 import urllib.error
 import urllib.request
 
+import jobtitle
 import platform_compat
 
 
@@ -20,6 +21,8 @@ def _empty_profile() -> dict:
         "user_id": "",
         "corp_id": "",
         "corp_name": "",
+        "title": "",
+        "dept_name": "",
         "git_name": "",
         "git_email": "",
         "jira_username": "",
@@ -107,8 +110,8 @@ def detect_dws_identity(dws_bin: str | None = None) -> dict:
     try:
         p = platform_compat.run_utf8([exe, "auth", "status"], timeout=10)
         return parse_dws_auth_status(p.stdout or "")
-    except Exception:
-        return parse_dws_auth_status("")
+    except Exception as ex:
+        return {**parse_dws_auth_status(""), "error": f"执行 dws auth status 失败：{ex}"[:200]}
 
 
 def _git_config_get(git_bin: str, args: list[str], cwd: str | None = None) -> str:
@@ -165,6 +168,13 @@ def detect_jira_identity(jira_base: str, token: str, timeout: int = 10) -> dict:
         return {"ok": False, "name": "", "display_name": "", "email": "", "error": f"连接 Jira 失败：{type(ex).__name__}"}
 
 
+def refresh_job(path: str) -> dict:
+    """从钉钉通讯录更新本人职位与部门；查询失败时保留原值"""
+    job = jobtitle.detect_self()
+    current = load_profile(path)
+    return save_profile(path, {**current, **job}) if job else current
+
+
 def refresh_profile(
     path: str,
     jira_base: str = "",
@@ -174,8 +184,9 @@ def refresh_profile(
     current = load_profile(path)
     dws = detect_dws_identity()
     git = detect_git_identity(repo_dirs)
-    current["dws_authenticated"] = bool(dws.get("authenticated"))
-    current["dws_refresh_expires_at"] = dws.get("refresh_expires_at") or ""
+    if not dws.get("error"):      # dws 没跑起来 / 超时不等于未登录，保留上次状态
+        current["dws_authenticated"] = bool(dws.get("authenticated"))
+        current["dws_refresh_expires_at"] = dws.get("refresh_expires_at") or ""
     if dws.get("user_name"):
         current["user_name"] = dws["user_name"]
     if dws.get("user_id"):
@@ -184,6 +195,8 @@ def refresh_profile(
         current["corp_id"] = dws["corp_id"]
     if dws.get("corp_name"):
         current["corp_name"] = dws["corp_name"]
+    if current["dws_authenticated"]:
+        current.update(jobtitle.detect_self() or {})
     if git.get("git_name"):
         current["git_name"] = git["git_name"]
     if git.get("git_email"):
@@ -194,7 +207,8 @@ def refresh_profile(
             current["jira_username"] = jira["name"]
             current["jira_display_name"] = jira["display_name"]
             current["jira_email"] = jira["email"]
-    return save_profile(path, current)
+    # dws_error 只随本次结果返回给界面，不落盘
+    return {**save_profile(path, current), "dws_error": dws.get("error") or ""}
 
 
 def my_names(profile: dict) -> list[str]:

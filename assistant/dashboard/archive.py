@@ -24,6 +24,12 @@ def _strs(v):
     return None if all(isinstance(x, str) and x.strip() for x in v) else "每一项都要是非空的文字"
 
 
+def _strs_map(v):
+    ok = all(isinstance(k, str) and k.strip() and isinstance(rows, list) and rows
+             and all(isinstance(x, str) and x.strip() for x in rows) for k, rows in v.items())
+    return None if ok else "每一项要是：名字 → 几条非空的文字"
+
+
 def _regex(v):
     try:
         re.compile(v)
@@ -108,9 +114,14 @@ for _k, _label in (("worktree", "在独立工作区里改"), ("inplace", "直接
     conf.define("rules.env." + _k, {}, scope="team", check=_str_map, label=f"任务说明里关于环境和验证的那一段：{_label}",
                 help="按工程类型各写一份。")
 
+conf.define("principles.by_role", {}, scope="team", check=_strs_map, label="各工种的分工原则",
+            help="工种 → 原则（每条一句）。工种由钉钉职位判定；本人在「我的分工原则」里写了自己的，就不用这里的。")
+conf.define("principles.generic", [], scope="team", check=_strs, label="工种未知时的分工原则",
+            help="判定不出工种时用这几条，不替人下结论。")
+
 # ---- 个人层 ----
 conf.define("principles", [], scope="personal", check=_strs, label="我的分工原则",
-            help="每条一句。写进工作画像，研判消息归不归我时会参考。")
+            help="每条一句。写进工作画像，研判消息归不归我时会参考。留空就按我的工种取团队里的那一份。")
 conf.define("roles", [], scope="personal", check=_roles, label="我承担的职能",
             help="不属于某一个项目的职责。每项：名称、适用的项目（空表示全部）、识别线索。")
 
@@ -242,9 +253,14 @@ def resource_writable(project=None):
     return bool(resource_path(project)) and conf.get("resource.writable", project=project) is True
 
 
-def principles():
-    """我的分工原则，一条一句。"""
-    return [str(p).strip() for p in conf.get("principles") or [] if str(p).strip()]
+def principles(role=""):
+    """分工原则，一条一句。本人写了自己的用自己的；没写就按工种取团队里的那一份；工种未知用通用的。"""
+    clean = lambda rows: [str(p).strip() for p in rows or [] if str(p).strip()]     # noqa: E731
+    mine = clean(conf.get("principles"))
+    if mine:
+        return mine
+    by_role = conf.get("principles.by_role") or {}
+    return clean(by_role.get(str(role or ""))) or clean(conf.get("principles.generic"))
 
 
 JIRA_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")

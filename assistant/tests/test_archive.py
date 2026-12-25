@@ -30,7 +30,8 @@ class TestTemplate(DataDirCase):
         vals = template_values()
         for key in ("jira.status.open", "jira.status.reopened", "jira.status.in_progress", "jira.status.resolved",
                     "jira.status.done_extra", "jira.status.closed", "jira.status.handed_to_qa", "jira.bug_types",
-                    "jira.transition.start", "jira.transition.reopen", "jira.transition.resolve", "principles",
+                    "jira.transition.start", "jira.transition.reopen", "jira.transition.resolve", "principles.by_role",
+                    "principles.generic",
                     "feeds.bundle_map", "feeds.service_map", "layout.resource_path"):
             self.assertTrue(vals.get(key), key)
         for mode in ("worktree", "inplace"):
@@ -100,11 +101,24 @@ class TestHelpers(DataDirCase):
         self.assertEqual(archive.service_map(), {**base_s, "demogame2": "DemoProj"})
         self.assertEqual(list(archive.service_map())[:len(base_s)], list(base_s))      # 原有的顺序不变
 
-    def test_principles_are_personal(self):
-        self.assertEqual(archive.principles(), template_values()["principles"])
+    def test_principles_go_by_role_unless_i_wrote_my_own(self):
+        by_role, generic = template_values()["principles.by_role"], template_values()["principles.generic"]
+        self.assertGreaterEqual(len(by_role), 2)
+        for role, rows in by_role.items():
+            self.assertEqual(archive.principles(role), rows, role)
+        for unknown in ("", None, "没有这个工种"):
+            self.assertEqual(archive.principles(unknown), generic)
+        self.assertEqual(archive.principles(), generic)
         self.assertFalse(conf.put("personal", "principles", ["只接程序的事", "  "])[0])     # 空的一条不收
         conf.put("personal", "principles", ["只接程序的事"])
-        self.assertEqual(archive.principles(), ["只接程序的事"])
+        for role in list(by_role) + [""]:
+            self.assertEqual(archive.principles(role), ["只接程序的事"])               # 本人写了：以本人的为准
+        conf.reset("personal", "principles")
+        self.assertTrue(conf.put("team", "principles.by_role", {"合成工种": ["只做合成的事"]})[0])
+        self.assertEqual(archive.principles("合成工种"), ["只做合成的事"])
+        self.assertEqual(archive.principles(next(iter(by_role))), generic)             # 团队改了表：表里没有的工种用通用的
+        for bad in ({"合成工种": []}, {"合成工种": "一句话"}, {"": ["x"]}, {"合成工种": ["x", " "]}):
+            self.assertFalse(conf.put("team", "principles.by_role", bad)[0], bad)
         self.assertFalse(conf.put("project", "principles", ["x"], project="DemoProj")[0])     # 不是项目层的东西
 
     def test_env_rules_follow_engine_type_per_project(self):

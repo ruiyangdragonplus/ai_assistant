@@ -34,6 +34,25 @@ class TestIdentity(unittest.TestCase):
         self.assertFalse(bad["authenticated"])
         self.assertEqual(bad["user_name"], "")
 
+    def test_refresh_profile_reports_dws_error_and_keeps_last_state(self):
+        """dws 跑不起来 / 超时不等于未登录：保留上次状态并带回原因"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "profile.json")
+            identity.save_profile(path, {"dws_authenticated": True, "user_name": "张三"})
+            git = mock.patch("identity.detect_git_identity", return_value={})
+            exe = mock.patch("identity.platform_compat.find_executable", return_value="dws")
+            with git, exe, mock.patch("identity.platform_compat.run_utf8", side_effect=OSError("不是有效的 Win32 应用程序")):
+                prof = identity.refresh_profile(path)
+            self.assertTrue(prof["dws_authenticated"])
+            self.assertIn("Win32", prof["dws_error"])
+            self.assertNotIn("dws_error", identity.load_profile(path))
+
+            out = subprocess.CompletedProcess([], 0, '{"authenticated": false}', "")
+            with git, exe, mock.patch("identity.platform_compat.run_utf8", return_value=out):
+                prof = identity.refresh_profile(path)
+            self.assertFalse(prof["dws_authenticated"])
+            self.assertEqual(prof["dws_error"], "")
+
     def test_detect_git_identity_falls_back_to_local_repo(self):
         with tempfile.TemporaryDirectory() as repo:
             subprocess.run(["git", "init", repo], check=True, capture_output=True)
@@ -95,11 +114,13 @@ class TestIdentity(unittest.TestCase):
             p = os.path.join(tmp, "profile.json")
             identity.save_profile(p, {"aliases": ["老张", "San"], "inferred_profile": "偏资源"})
             with mock.patch("identity.detect_dws_identity", return_value={"authenticated": True, "user_name": "张三", "user_id": "u1", "corp_id": "c1", "corp_name": "Co"}), \
+                 mock.patch("identity.jobtitle.detect_self", return_value={"title": "系统策划", "dept_name": "策划"}), \
                  mock.patch("identity.detect_git_identity", return_value={"git_name": "zhangsan", "git_email": "zs@example.com"}), \
                  mock.patch("identity.detect_jira_identity", return_value={"ok": True, "name": "zhang.san", "display_name": "张三(Jira)", "email": "zs@example.com"}):
                 prof = identity.refresh_profile(p, jira_base="https://jira.example.com", jira_token="SUPER_SECRET_TOKEN")
             self.assertEqual(prof["aliases"], ["老张", "San"])
             self.assertEqual(prof["user_name"], "张三")
+            self.assertEqual((prof["title"], prof["dept_name"]), ("系统策划", "策划"))
             self.assertEqual(prof["git_name"], "zhangsan")
             self.assertEqual(prof["jira_display_name"], "张三(Jira)")
             raw = open(p, encoding="utf-8").read()

@@ -45,6 +45,7 @@ import platform_compat
 import identity
 import discovery
 import repo_policy
+import resrelay
 import jenkins
 import archive
 import attribution
@@ -272,8 +273,8 @@ def backfill_builds():
     cache = load_json(BUILD_CACHE, {})
     if cache.get("at") and time.time() - cache["at"] < 600 and all(b.get("path") for b in cache.get("builds", [])):
         return cache.get("builds", [])
-    code, out, err = run(["dws", "chat", "+chat-list", "--types", "group", "--page-all", "--page-size", "100",
-                          "--page-limit", "50", "-f", "json"], timeout=180)
+    out = platform_compat.run_dws(["chat", "+chat-list", "--types", "group", "--page-all", "--page-size", "100",
+                                   "--page-limit", "50", "-f", "json"], timeout=180).stdout
     groups = []
     try:
         groups = [c for c in json.loads(out).get("chats", []) if is_build_chat(c.get("name"))]
@@ -281,8 +282,8 @@ def backfill_builds():
         pass
     builds = []
     for g in groups:
-        code, out, err = run(["dws", "chat", "+chat-messages", "--group", g["openConversationId"], "--limit", "30",
-                              "--no-reactions", "-f", "json"], timeout=60)
+        out = platform_compat.run_dws(["chat", "+chat-messages", "--group", g["openConversationId"], "--limit", "30",
+                                       "--no-reactions", "-f", "json"], timeout=60).stdout
         try:
             msgs = json.loads(out).get("messages", [])
         except Exception:
@@ -305,6 +306,26 @@ def clean_req_content(text):
     return cleaned.strip()
 
 
+# 「美术资源到了」也是一种需求：进需求列表，之后和其他需求走同一套确认、派活流程
+RES_ACTION = "美术库有新资源：更新主仓库的 Res 指针，并检查程序侧要不要跟着改"
+RES_WAVE_HOURS = 2      # 同一个群同一项目在这个时间内的几条消息算同一波资源
+RES_HINT = """
+
+这条需求是「美术资源到达」：
+- 在 Res 子模块里 fetch，确认对应分支的新提交；把主仓库的 Res 子模块指针更新到它并提交（不需要检出时用 git update-index --cacheinfo 160000,<sha>,Res）；
+- 美术库里的内容只读，不要修改、提交或推送美术库；
+- 检查主仓库代码 / prefab / 配置是否引用了被删的资源或路径，新增内容在程序侧有没有对应配置；需要改就做最小改动；
+- 美术侧问题（缺图、命名不规范、配置没导出等）写进 questions，并在回群话术里点名需要谁处理。"""
+
+
+def res_requirement(verdict, project):
+    """AI 没判过或判成非需求时，资源到达消息仍按需求处理；AI 判成需求的保留它提炼的内容"""
+    if verdict and not verdict.get("fallback") and verdict.get("is_req"):
+        return verdict
+    return {**(verdict or {}), "is_req": True, "merge_into": "", "merged": None, "project": project,
+            "title": f"{project} 美术资源到达接力".strip(), "action": RES_ACTION, "summary": RES_ACTION}
+
+
 def collect_messages():
     state = load_json(STATE, {"handled": {}})
     overrides = state.get("override", {})
@@ -312,6 +333,7 @@ def collect_messages():
     known = {p["name"].lower(): p["name"] for p in all_projects()}
     since = (datetime.now() - timedelta(days=refine.LOOKBACK_DAYS)).strftime("%Y-%m-%d")
     reqs, live_builds = [], []
+    me, res_waves = me_name(), {}
     if os.path.exists(EVENTS):
         with open(EVENTS, encoding="utf-8") as f:
             lines = f.readlines()[-5000:]
@@ -331,7 +353,8 @@ def collect_messages():
             if when[:10] < since and not v:
                 continue
             rule_ok, rule_reason, cand = refine.rule_eval(e)
-            if not (cand or v or mid in overrides):
+            is_res = resrelay.is_arrival(e, me) and refine.addressed_to_me(e)
+            if not (cand or v or mid in overrides or is_res):
                 continue
             ai_ok = v is not None and not v.get("fallback")
             if mid in overrides:
@@ -343,7 +366,7 @@ def collect_messages():
             conf = (v or {}).get("confidence")
             ask = bool(ai_ok and mid not in overrides and isinstance(conf, (int, float))
                        and learning.ASK_LOW <= conf <= learning.ASK_HIGH and not (v or {}).get("merge_into"))
-            if not show and not (ai_ok and rule_ok) and mid not in overrides and not ask:
+            if not show and not (ai_ok and rule_ok) and mid not in overrides and not ask and not is_res:
                 continue  # 规则和 AI 都不认为是需求的候选不进列表；规则命中但被 AI 否决的进「AI 判定非需求」
             raw_proj = ((v or {}).get("project") or "").strip()
             # AI 给的项目不在名单里也照原样保留（多半是不属于我的项目），不能退回去按群名套到我的项目上
@@ -354,6 +377,17 @@ def collect_messages():
                      reason=rule_reason, rule_req=rule_ok, ai=v if ai_ok else None, show=show,
                      override=overrides.get(mid), ask=ask,
                      req_root=refine.root_of(mid, verdicts) if ai_ok and v.get("is_req") else mid)
+            if is_res and overrides.get(mid) is not False:
+                e.update(res=True, show=True, ask=False, ai=res_requirement(v, e["project"]))
+                if not (ai_ok and v.get("is_req")):      # AI 已归并过的沿用 AI 的分组
+                    key = (e.get("conversation_id"), e["project"])
+                    wave = res_waves.get(key)
+                    near = wave and when and wave[1] and datetime.strptime(when, "%Y-%m-%d %H:%M:%S") \
+                        - datetime.strptime(wave[1], "%Y-%m-%d %H:%M:%S") <= timedelta(hours=RES_WAVE_HOURS)
+                    # 已处理的那一波不再并入，否则新消息会跟着被藏起来
+                    if near and bool(state["handled"].get(wave[0])) == bool(e["handled"]):
+                        e["req_root"] = wave[0]
+                    res_waves[key] = (e["req_root"], when)
             reqs.append(e)
     reqs.sort(key=lambda r: r["when"], reverse=True)
     reqs.sort(key=lambda r: (1 if r.get("handled") else 0, 0 if r.get("mentioned") else 1))
@@ -919,8 +953,7 @@ def group_todos(todos):
 
 
 def dws_json(args, timeout=60):
-    code, out, err = run(["dws"] + args + ["-f", "json"], timeout)
-    js = json.loads(out)
+    js = json.loads(platform_compat.run_dws(args + ["-f", "json"], timeout=timeout).stdout)
     return js.get("data", js)
 
 
@@ -1342,7 +1375,7 @@ class Handler(BaseHTTPRequestHandler):
         if path_only == "/api/identity":
             prof = identity.load_profile(PROFILE)
             if body.get("clear") == "dws":
-                for k in ("user_name", "user_id", "corp_id", "corp_name", "dws_refresh_expires_at"):
+                for k in ("user_name", "user_id", "corp_id", "corp_name", "title", "dept_name", "dws_refresh_expires_at"):
                     prof[k] = ""
                 prof["dws_authenticated"] = False
             elif body.get("clear") == "jira":
@@ -1640,7 +1673,7 @@ def send_nudge(it, text, key):
     if it.get("kind") != "all-direct" and odid:
         args += ["--at-open-dingtalk-ids", odid]      # dws 自动补齐 @ 占位符
     try:
-        p = subprocess.run(["dws", *args], capture_output=True, text=True, timeout=90)
+        p = platform_compat.run_dws(args, timeout=90)
     except subprocess.TimeoutExpired:
         return False, "unknown", "超时"
     out = (p.stdout or "") + (p.stderr or "")
@@ -1909,7 +1942,7 @@ def workprofile_payload():
             "generated_at": datetime.fromtimestamp(snap["at"]).strftime("%Y-%m-%d %H:%M") if snap.get("at") else "",
             "building": _wp_job["building"], "error": _wp_job["error"], "ai_status": refine.snapshot()[1],
             "distilled_at": datetime.fromtimestamp(mc["at"]).strftime("%Y-%m-%d %H:%M") if mc.get("at") else "",
-            "distill_reason": mc.get("reason") or ""}
+            "distill_reason": mc.get("reason") or "", "persona": refine.workprofile.persona.payload()}
 
 
 def _build_workprofile(deep=True):
@@ -2241,6 +2274,8 @@ def req_ctx(root, items):
     if msgs:
         prompt += ("\n\n群里围绕这个需求的完整讨论（按时间顺序，含没被判成需求的消息；以最后的结论为准，"
                    "前面被否定的方案不要做）：\n" + material.wrap("群聊讨论", transcript_text(msgs)))
+    if any(i.get("res") for i in items):
+        prompt += RES_HINT
     a = lead.get("ai") or {}
     a = {**a, **(a.get("merged") or {})}
     ids = [lead["message_id"]] + [i["message_id"] for i in items if i is not lead]

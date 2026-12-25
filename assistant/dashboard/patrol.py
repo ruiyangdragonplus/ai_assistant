@@ -221,12 +221,22 @@ def _words(text):
     return [w.strip() for w in _SPLIT.split(str(text or "")) if w.strip()]
 
 
+def _my_role():
+    """本人的工种：分工原则按它取。取不到就当作未知（用通用的那几条）。"""
+    try:
+        import workprofile          # 放在函数里：它带着一串别的模块，巡检关着时不必加载
+        return workprofile.my_role()
+    except Exception as ex:
+        extend.note_error("patrol:role", ex)
+        return ""
+
+
 def _context(project):
     """评估要用的项目档案"""
     return {"accepts": conf.get("role.accepts", project=project) or "",
             "declines": conf.get("role.declines", project=project) or "",
             "handoff": [str(p).strip() for p in (conf.get("people.handoff", project=project) or []) if str(p).strip()],
-            "principles": archive.principles()}
+            "principles": archive.principles(_my_role())}
 
 
 # ---------- 拉取 ----------
