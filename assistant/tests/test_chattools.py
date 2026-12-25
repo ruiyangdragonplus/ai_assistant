@@ -462,7 +462,7 @@ class TestTodoList(Base):
         self.assertEqual(len(self.ids()), 9)
 
     def test_result_says_what_is_left_out(self):
-        self.assertIn("不含商店撞号", chattools.call("todo_list", {})["note"])
+        self.assertIn("不含商店撞号和工作时间分配", chattools.call("todo_list", {})["note"])
         self.assertEqual(chattools.call("todo_list", {"kind": "jira"})["note"], "")
 
     def test_long_titles_are_cut(self):

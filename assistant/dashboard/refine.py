@@ -409,14 +409,14 @@ def resolve_id(tgt, known):
 
 
 def same_project(a, b):
-    """两个项目名是不是同一个项目：AI 提炼时会写成「roommatch（ProjectASMR2）」这样的变体，不能只比字符串"""
+    """两个项目名是不是同一个项目：AI 提炼时会写成「一个叫法（另一个叫法）」这样的变体，不能只比字符串"""
     a, b = (a or "").strip().lower(), (b or "").strip().lower()
     if not a or not b:
         return False
     if a == b:
         return True
     ta, tb = (set(re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]+", x)) for x in (a, b))
-    if (a in tb or b in ta) and min(len(a), len(b)) >= 3:      # 一个名字完整出现在另一个里（按词，不按子串：RoomMatch ≠ RoomMatch2）
+    if (a in tb or b in ta) and min(len(a), len(b)) >= 3:      # 一个名字完整出现在另一个里（按词，不按子串：名字后面多一个数字的是另一个项目）
         return True
     pa, pb = PROJECT_OF(a), PROJECT_OF(b)
     return bool(pa) and pa == pb

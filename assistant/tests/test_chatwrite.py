@@ -331,6 +331,16 @@ class TestDispatch(Base):
         self.assertEqual(self.calls, [("auto", "start_req", {"ids": ["m1", "m2"], "force": False})])
         self.assertTrue(r["ok"])
 
+    def test_req_card_warns_when_the_requirement_is_not_for_development(self):
+        self.reqs += [dict(req("m1", title="问一下开关在哪"), handle="verify"), dict(req("m2", title="加一个开关"), handle="dev"), req("m3")]
+        self.mine["req"] += ["m1", "m2", "m3"]
+        warn = [x for x in self.card("dispatch_req", id="m1")["lines"] if x.startswith("注意：")]
+        self.assertEqual(len(warn), 1)
+        self.assertIn("「查证后回复」", warn[0])
+        self.assertIn("不会替你回复", warn[0])
+        for mid in ("m2", "m3"):                                      # 要开发的、没给处理方式的：不提醒
+            self.assertFalse(any(x.startswith("注意：") for x in self.card("dispatch_req", id=mid)["lines"]), mid)
+
     def test_req_warning_asks_again_and_second_time_forces(self):
         self.reqs.append(req("m1"))
         self.mine["req"].append("m1")

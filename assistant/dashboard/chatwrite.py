@@ -275,14 +275,31 @@ def _mine(kind):
     return set((got.get(kind) if isinstance(got, dict) else None) or [])
 
 
+def _handle(root, items):
+    """这条需求的处理方式（研判给的或者使用者改过的）。没有给的是空串。"""
+    lead = next((i for i in items if i.get("message_id") == root), items[0])
+    return str(lead.get("handle") or "").strip()
+
+
+def _handle_name(mode):
+    try:
+        import handling
+        return str(handling.MODES.get(mode) or mode)
+    except Exception:              # 取不到中文名时显示原来的取值，不影响出卡片
+        return mode
+
+
 def _dispatch_req_card(a, env):
     items, title, chat, project = _req_group(a["id"])
     if not items:
         raise Refuse("没有找到这条需求")
     if not any(i.get("message_id") in _mine("req") for i in items):
         raise Refuse("这条需求不是明确指派给你的，不能派活")
-    return {"title": "派活：" + title, "lines": ["需求：" + title, "所在的群：" + chat, "项目：" + project,
-                                               "要做的：把这条需求派给助手去做（做完以后要你审核）"]}
+    lines = ["需求：" + title, "所在的群：" + chat, "项目：" + project, "要做的：把这条需求派给助手去做（做完以后要你审核）"]
+    mode = _handle(a["id"], items)
+    if mode and mode != "dev":           # 和页面派活前的提醒一样：这类需求看起来不用改代码
+        lines.append(f"注意：这条需求的处理方式是「{_handle_name(mode)}」，看起来不需要改代码。派出去以后助手只会去项目里开发，不会替你回复")
+    return {"title": "派活：" + title, "lines": lines}
 
 
 def _dispatch_req(a, env):

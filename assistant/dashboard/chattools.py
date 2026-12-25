@@ -414,7 +414,7 @@ def _build_list(a, env):
 # ---------- 看待办 ----------
 
 def _decide(project, now=None):
-    """待拍板的事。规则和顺序照页面的 buildDecideItems；商店撞号那一项的数据没有登记到扩展点，这里不含。"""
+    """待拍板的事。规则和顺序照页面的 buildDecideItems；商店撞号和工作时间分配这两项的数据没有登记到扩展点，这里不含。"""
     mine = set(_projects())
     ok = lambda p: bool(p) and p in mine and (not project or p == project)
     tasks = [t for t in _tasks() if ok(t.get("project"))]
@@ -499,7 +499,7 @@ def _todo_list(a, env):
         items += _reqs(project)
     if kind in ("", "jira"):
         items += _jira(project)
-    return {"items": items, "note": "不含商店撞号" if kind in ("", "decide") else ""}
+    return {"items": items, "note": "不含商店撞号和工作时间分配" if kind in ("", "decide") else ""}
 
 
 # ---------- 这一版的工具 ----------
