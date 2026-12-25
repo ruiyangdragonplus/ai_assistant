@@ -130,3 +130,27 @@ class TestConf(DataDirCase):
             conf.define("t.bad", 1, scope="global")
         with self.assertRaises(ValueError):
             conf.define("t.bad", "a", kind="choice")
+
+
+class TestProblem(TestConf):
+    """只检查不保存：和保存用同一套检查，给出同样的原因。"""
+
+    CASES = [("personal", "no.such", 1, None), ("nowhere", "t.num", 1, None), ("personal", "t.team", "b", None),
+             ("project", "t.proj", True, None), ("project", "t.proj", True, "  "), ("personal", "t.num", "多", None),
+             ("personal", "t.num", True, None), ("personal", "t.num", 0, None), ("project", "t.mode", "nope", "P"),
+             ("project", "t.deny", [], "P"), ("project", "t.deny", ["y"], "P")]
+
+    def test_same_reason_as_put_and_nothing_is_saved(self):
+        for scope, key, value, project in self.CASES:
+            why = conf.problem(scope, key, value, project)
+            self.assertTrue(why, (scope, key, value))
+            self.assertEqual(conf.put(scope, key, value, project), (False, why), (scope, key, value))
+        self.assertFalse(os.path.isdir(store.path("conf")))
+        self.assertEqual(oplog.load(), [])
+
+    def test_good_value_gives_empty_and_is_not_saved(self):
+        for scope, key, value, project in (("personal", "t.num", 5, None), ("team", "t.team", "b", None),
+                                           ("project", "t.mode", "auto", "P"), ("project", "t.deny", ["x", "y"], "P")):
+            self.assertEqual(conf.problem(scope, key, value, project), "", (scope, key))
+        self.assertEqual(conf.get("t.num"), 20)
+        self.assertFalse(os.path.isdir(store.path("conf")))

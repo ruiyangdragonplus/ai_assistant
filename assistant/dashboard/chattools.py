@@ -1,11 +1,13 @@
 """对话里的工具：后台登记的函数。模型只能按名字请求，给的参数只能是登记时声明过的。
 
 - 工具的种类写死在这里，不做成配置；模型请求没登记的名字、给没声明的参数，都不执行。
-- 这一版登记的全部是只读的（记意见除外：它只写助手自己的反馈清单）。标了 writes 的工具在这里一律不执行，
-  第二版由对话出卡片、使用者点了以后再走各自已有的入口。
+- 这个文件里登记的全部是只读的（记意见除外：它只写助手自己的反馈清单）。会改东西的工具登记在 chatwrite.py。
+- 会改东西的工具（writes）不能直接执行：call() 永远不执行它。先 propose() 出一张卡片，卡片上的文字由工具的
+  preview 函数按参数和当时的数据写；使用者点了按钮以后 execute() 再查一遍，情况变了就不执行。
 - 工具不直接 import server：要用后台的数据，从扩展点 extend.CTX 上取；没登记的名字取到的是空。
 - 「看待办」的口径照页面脚本里的 buildDecideItems、groupReqs、visibleReqGroups 写。口径有两份，页面那份改了这里要跟。
 """
+import hashlib
 import json
 import re
 import time
@@ -15,8 +17,11 @@ import extend
 import opcatalog
 import oplog
 
-PARAM_KINDS = ("text", "int", "choice", "project")
+PARAM_KINDS = ("text", "int", "choice", "project", "value")
 TEXT_MAX, TITLE_LEN, BRIEF_LEN = 200, 60, 200
+VALUE_MAX = 200               # value 类参数是文字时最多多少字
+CARD_TITLE, CARD_LINES, CARD_LINE_LEN, BUTTON_LEN = 120, 20, 2100, 12
+CHANGED_MSG = "情况和出卡片的时候不一样了，没有执行。请重新说一遍"
 MAX_ITEMS_DEFAULT = 20
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,30}$")
 _PARAM_RE = re.compile(r"^[a-z][a-z0-9_]{0,30}$")
@@ -36,14 +41,28 @@ PROMISE_SOON_MIN = 60          # 和页面一样：一小时内到期的承诺�
 TIME_FMT = "%Y-%m-%d %H:%M:%S"
 
 
+class Refuse(Exception):
+    """卡片函数里用：对象不在了、不是本人的、状态不对。原因会原样告诉使用者和模型。"""
+
+
 # ---------- 登记 ----------
 
-def register(name, label, desc, params, fn, writes=False):
-    """登记一个工具。声明不合规直接报错：这是写代码时的错，不是运行时的情况。"""
+def register(name, label, desc, params, fn, writes=False, preview=None, helper=None, helper_label=""):
+    """登记一个工具。声明不合规直接报错：这是写代码时的错，不是运行时的情况。
+    会改东西的工具（writes）还要给 preview(args, env)：只读，返回卡片上写什么
+    {title, lines, note, edit: {name, label, max}, button}；对象不在了、状态不对时抛 Refuse。
+    fn(args, env) 是真正执行的函数，返回 {ok, msg, again: {extra, button}}。
+    helper(args, env) 是卡片上辅助按钮的函数，返回 {ok, text, note}。"""
     if not isinstance(name, str) or not _NAME_RE.match(name):
         raise ValueError("工具的名字要是小写英文加下划线：" + repr(name))
     if not callable(fn):
         raise ValueError(name + " 没有给出函数")
+    if writes and not callable(preview):
+        raise ValueError(name + " 会改东西，要给出写卡片的函数")
+    if not writes and (preview is not None or helper is not None):
+        raise ValueError(name + " 是只读的，不出卡片")
+    if helper is not None and (not callable(helper) or not str(helper_label or "").strip()):
+        raise ValueError(name + " 的辅助按钮要有函数和文字")
     seen = set()
     for p in params:
         if not isinstance(p, dict) or not _PARAM_RE.match(str(p.get("name") or "")) or p.get("kind") not in PARAM_KINDS:
@@ -54,6 +73,7 @@ def register(name, label, desc, params, fn, writes=False):
             raise ValueError(f"{name} 的参数名重复：{p['name']}")
         seen.add(p["name"])
     TOOLS[name] = {"name": name, "label": str(label or name), "desc": str(desc or ""), "writes": bool(writes), "fn": fn,
+                   "preview": preview, "helper": helper, "helper_label": str(helper_label or "").strip()[:BUTTON_LEN],
                    "params": [{"name": p["name"], "kind": p["kind"], "label": str(p.get("label") or p["name"]),
                                "required": bool(p.get("required")), "choices": list(p.get("choices") or []),
                                "min": p.get("min"), "max": p.get("max")} for p in params]}
@@ -111,6 +131,15 @@ def _clean_args(tool, args):
         elif p["kind"] == "project":
             if not isinstance(v, str) or v not in _projects():
                 return None, f"参数「{p['label']}」要填登记过的项目名"
+        elif p["kind"] == "value":
+            if isinstance(v, str):
+                v = v.strip()[:VALUE_MAX]
+                if not v:
+                    if p["required"]:
+                        return None, f"缺少参数「{p['label']}」"
+                    continue
+            elif not isinstance(v, (bool, int, float)):
+                return None, f"参数「{p['label']}」只能是是否、数字或文字"
         out[name] = v
     return out, ""
 
@@ -144,6 +173,116 @@ def call(name, args, env=None):
         notes.append(f"还有 {len(items) - limit} 条没有列出")
         items = items[:limit]
     return dict(out, ok=True, items=items, note="；".join(n for n in notes if n))
+
+
+# ---------- 会改东西的工具：出卡片、执行 ----------
+
+def _sig(title, lines):
+    return hashlib.sha1(json.dumps([title, lines], ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
+
+
+def _card(t, clean, env):
+    """调工具的 preview，把结果归整成卡片。Refuse 和别的异常留给调用方。"""
+    got = t["preview"](clean, dict(env or {}))
+    got = got if isinstance(got, dict) else {}
+    title = re.sub(r"\s+", " ", str(got.get("title") or t["label"])).strip()[:CARD_TITLE]
+    lines = [str(x).strip()[:CARD_LINE_LEN] for x in (got.get("lines") or []) if str(x or "").strip()][:CARD_LINES]
+    edit = None
+    e = got.get("edit")
+    if isinstance(e, dict) and any(p["name"] == e.get("name") and p["kind"] == "text" for p in t["params"]):
+        p = next(p for p in t["params"] if p["name"] == e["name"])
+        edit = {"name": p["name"], "label": str(e.get("label") or p["label"])[:40], "max": int(p["max"] or TEXT_MAX),
+                "value": clean.get(p["name"], ""), "must": bool(e.get("must"))}
+    return {"title": title, "lines": lines, "note": str(got.get("note") or "").strip()[:CARD_LINE_LEN], "edit": edit,
+            "button": str(got.get("button") or "做").strip()[:BUTTON_LEN] or "做", "helper": t["helper_label"],
+            "args": clean, "sig": _sig(title, lines)}
+
+
+def _write_tool(name, out):
+    name = str(name or "")[:40]
+    t = TOOLS.get(name)
+    out.update(tool=name, label=t["label"] if t else "")
+    if not t:
+        return None, "没有这个工具"
+    if not t["writes"]:
+        return None, "这个工具是只读的，不出卡片"
+    return t, ""
+
+
+def propose(name, args, env=None):
+    """提出一个会改东西的动作：只出卡片，什么都不执行。返回 {tool, label, ok, msg, card}；不抛异常。"""
+    out = {"ok": False, "msg": "", "card": None}
+    t, err = _write_tool(name, out)
+    if not t:
+        return dict(out, msg=err)
+    clean, err = _clean_args(t, args)
+    if err:
+        return dict(out, msg=err)
+    try:
+        card = _card(t, clean, env)
+    except Refuse as why:
+        return dict(out, msg=str(why)[:300] or "现在不能做这件事")
+    except Exception as ex:
+        extend.note_error("chattools:preview:" + out["tool"], ex)
+        return dict(out, msg="这个工具出错了，没有出卡片")
+    return dict(out, ok=True, card=card)
+
+
+def execute(name, args, sig, env=None):
+    """使用者点了按钮以后调。先按当时的数据再查一遍：参数、对象、状态，以及会做的事和卡片上写的是不是还一样；
+    都对才执行。返回 {tool, label, ok, msg, stale, again}；不抛异常。stale 为真表示没有执行、情况变了。"""
+    out = {"ok": False, "msg": "", "stale": False, "again": None}
+    t, err = _write_tool(name, out)
+    if not t:
+        return dict(out, msg=err)
+    clean, err = _clean_args(t, args)
+    if err:
+        return dict(out, stale=True, msg=err)
+    try:
+        card = _card(t, clean, env)
+    except Refuse as why:
+        return dict(out, stale=True, msg=str(why)[:300] or "现在不能做这件事")
+    except Exception as ex:
+        extend.note_error("chattools:preview:" + out["tool"], ex)
+        return dict(out, msg="再查的时候出错了，没有执行")
+    if card["sig"] != sig:
+        return dict(out, stale=True, msg=CHANGED_MSG)
+    try:
+        got = t["fn"](clean, dict(env or {}))
+    except Exception as ex:
+        extend.note_error("chattools:run:" + out["tool"], ex)
+        return dict(out, msg="执行的时候出错了，结果不确定，请到对应的页面核对")
+    got = got if isinstance(got, dict) else {}
+    ok = bool(got.get("ok"))
+    again = got.get("again") if not ok and isinstance(got.get("again"), dict) else None
+    if again:
+        again = {"extra": again.get("extra") if isinstance(again.get("extra"), dict) else {},
+                 "button": str(again.get("button") or "仍然要做").strip()[:BUTTON_LEN]}
+    return dict(out, ok=ok, msg=str(got.get("msg") or ("做完了" if ok else "没有成功"))[:500], again=again)
+
+
+def assist(name, args, env=None):
+    """卡片上的辅助按钮（例如让助手起草）。返回 {tool, label, ok, msg, text, note}；不抛异常，不执行工具本身。"""
+    out = {"ok": False, "msg": "", "text": "", "note": ""}
+    t, err = _write_tool(name, out)
+    if not t:
+        return dict(out, msg=err)
+    if not t["helper"]:
+        return dict(out, msg="这张卡片没有这个按钮")
+    clean, err = _clean_args(t, args)
+    if err:
+        return dict(out, msg=err)
+    try:
+        got = t["helper"](clean, dict(env or {}))
+    except Refuse as why:
+        return dict(out, msg=str(why)[:300])
+    except Exception as ex:
+        extend.note_error("chattools:helper:" + out["tool"], ex)
+        return dict(out, msg="出错了，没有拿到结果")
+    got = got if isinstance(got, dict) else {}
+    ok = bool(got.get("ok")) and bool(str(got.get("text") or "").strip())
+    return dict(out, ok=ok, text=str(got.get("text") or "") if ok else "", note=str(got.get("note") or "")[:300],
+                msg="" if ok else str(got.get("msg") or "没有拿到结果")[:300])
 
 
 # ---------- 小工具函数 ----------
@@ -265,7 +404,8 @@ def _build_list(a, env):
             st = str(j.get("status") or "")
             if a.get("only") == "failed" and st != "failure":
                 continue
-            items.append({"name": _t(j.get("short_name") or j.get("job")), "project": proj, "status": BUILD_STATUS.get(st, st),
+            items.append({"id": str(j.get("key") or ""), "name": _t(j.get("short_name") or j.get("job")), "project": proj,
+                          "status": BUILD_STATUS.get(st, st),
                           "time": str(j.get("time") or "")[:16], "number": str(j.get("number") or ""),
                           "by": _t(j.get("by"), 20), "mine": "是" if j.get("key") in mine_keys else "否"})
     return {"items": items}

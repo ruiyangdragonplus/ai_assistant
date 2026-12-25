@@ -119,16 +119,153 @@ class TestRegistry(Base):
         self.assertEqual(len(extend.ERRORS), before + 1)
 
     def test_writing_tool_is_never_run_here(self):
-        chattools.register("t_write", "会改东西的", "", [], lambda a, env: self.seen.append("ran") or {}, writes=True)
+        chattools.register("t_write", "会改东西的", "", [], lambda a, env: self.seen.append("ran") or {}, writes=True,
+                           preview=lambda a, env: {"title": "要做一件事"})
         r = chattools.call("t_write", {})
         self.assertFalse(r["ok"])
         self.assertEqual(self.seen, [])
 
-    def test_this_version_registers_only_readonly_tools(self):
-        names = set(self._tools)
-        self.assertEqual(names, {"todo_list", "task_list", "task_get", "build_list", "conf_list", "op_list",
-                                 "feedback_list", "note_feedback"})
-        self.assertFalse(any(t["writes"] for t in self._tools.values()))
+    def test_readonly_tools_and_writing_tools_are_kept_apart(self):
+        readonly = {n for n, t in self._tools.items() if not t["writes"]}
+        self.assertEqual(readonly, {"todo_list", "task_list", "task_get", "build_list", "conf_list", "op_list",
+                                    "feedback_list", "note_feedback"})
+        for n, t in self._tools.items():
+            if t["writes"]:
+                self.assertTrue(callable(t["preview"]), n)          # 会改东西的每个都有写卡片的函数
+            else:
+                self.assertIsNone(t["preview"], n)
+
+
+class TestWriteRegistry(Base):
+    """会改东西的工具：只出卡片；点了以后再查一遍才执行。"""
+
+    def setUp(self):
+        super().setUp()
+        self.ran, self.state = [], {"title": "合成对象", "gone": False, "boom": False, "result": {"ok": True, "msg": "办好了"}}
+
+        def preview(a, env):
+            if self.state["boom"]:
+                raise RuntimeError("坏了")
+            if self.state["gone"]:
+                raise chattools.Refuse("这个对象已经不在了")
+            return {"title": "处理「" + self.state["title"] + "」", "lines": ["对象：" + a["id"], "", "动作：合成动作"],
+                    "note": "备注", "edit": {"name": "text", "label": "正文"}, "button": "发送"}
+
+        def run(a, env):
+            self.ran.append((a, env.get("extra")))
+            if isinstance(self.state["result"], Exception):
+                raise self.state["result"]
+            return self.state["result"]
+
+        chattools.register("t_do", "合成动作", "测试用", [
+            {"name": "id", "kind": "text", "label": "编号", "required": True},
+            {"name": "text", "kind": "text", "label": "正文", "max": 50},
+            {"name": "v", "kind": "value", "label": "值"}], run, writes=True, preview=preview,
+            helper=lambda a, env: {"ok": True, "text": "起草好的一段", "note": "参考了一条"}, helper_label="让助手起草")
+
+    def test_declarations(self):
+        fn = lambda a, env: {}
+        with self.assertRaises(ValueError):
+            chattools.register("t_w1", "", "", [], fn, writes=True)                       # 会改东西却没有卡片函数
+        with self.assertRaises(ValueError):
+            chattools.register("t_w2", "", "", [], fn, preview=fn)                        # 只读的不出卡片
+        with self.assertRaises(ValueError):
+            chattools.register("t_w3", "", "", [], fn, writes=True, preview=fn, helper=fn)  # 辅助按钮没有文字
+
+    def test_propose_makes_a_card_and_runs_nothing(self):
+        r = chattools.propose("t_do", {"id": "a1", "text": " 你好 "})
+        self.assertTrue(r["ok"], r)
+        c = r["card"]
+        self.assertEqual((c["title"], c["lines"], c["note"], c["button"], c["helper"]),
+                         ("处理「合成对象」", ["对象：a1", "动作：合成动作"], "备注", "发送", "让助手起草"))
+        self.assertEqual(c["edit"], {"name": "text", "label": "正文", "max": 50, "value": "你好", "must": False})
+        self.assertEqual(c["args"], {"id": "a1", "text": "你好"})
+        self.assertEqual(len(c["sig"]), 12)
+        self.assertEqual(self.ran, [])
+
+    def test_propose_refusals(self):
+        for name, args, word in (("no_such", {}, "没有这个工具"), ("task_list", {}, "只读"), ("t_do", {}, "缺少"),
+                                 ("t_do", {"id": "a", "x": 1}, "没有这些参数")):
+            r = chattools.propose(name, args)
+            self.assertFalse(r["ok"], name)
+            self.assertIsNone(r["card"])
+            self.assertIn(word, r["msg"])
+        self.state["gone"] = True
+        self.assertEqual(chattools.propose("t_do", {"id": "a"})["msg"], "这个对象已经不在了")
+        self.state.update(gone=False, boom=True)
+        before = len(extend.ERRORS)
+        r = chattools.propose("t_do", {"id": "a"})
+        self.assertFalse(r["ok"])
+        self.assertNotIn("坏了", r["msg"])
+        self.assertEqual(len(extend.ERRORS), before + 1)
+        self.assertEqual(self.ran, [])
+
+    def test_value_param(self):
+        for v, want in ((True, True), (False, False), (0, 0), (2.5, 2.5), ("  好  ", "好"), ("长" * 500, "长" * 200)):
+            self.assertEqual(chattools.propose("t_do", {"id": "a", "v": v})["card"]["args"].get("v"), want)
+        self.assertNotIn("v", chattools.propose("t_do", {"id": "a", "v": "  "})["card"]["args"])
+        for v in ([1], {"a": 1}):
+            self.assertFalse(chattools.propose("t_do", {"id": "a", "v": v})["ok"])
+
+    def test_execute_runs_once_with_the_same_arguments(self):
+        c = chattools.propose("t_do", {"id": "a1", "text": "你好"})["card"]
+        r = chattools.execute("t_do", c["args"], c["sig"], {"extra": {"force": True}})
+        self.assertEqual((r["ok"], r["msg"], r["stale"], r["again"]), (True, "办好了", False, None))
+        self.assertEqual(self.ran, [({"id": "a1", "text": "你好"}, {"force": True})])
+
+    def test_execute_refuses_when_the_object_is_gone(self):
+        c = chattools.propose("t_do", {"id": "a1"})["card"]
+        self.state["gone"] = True
+        r = chattools.execute("t_do", c["args"], c["sig"])
+        self.assertEqual((r["ok"], r["stale"], r["msg"]), (False, True, "这个对象已经不在了"))
+        self.assertEqual(self.ran, [])
+
+    def test_execute_refuses_when_what_it_would_do_changed(self):
+        c = chattools.propose("t_do", {"id": "a1"})["card"]
+        self.state["title"] = "换了一个对象"
+        r = chattools.execute("t_do", c["args"], c["sig"])
+        self.assertEqual((r["ok"], r["stale"], r["msg"]), (False, True, chattools.CHANGED_MSG))
+        self.assertEqual(self.ran, [])
+
+    def test_editable_text_does_not_change_the_signature(self):
+        c = chattools.propose("t_do", {"id": "a1", "text": "原来的"})["card"]
+        r = chattools.execute("t_do", dict(c["args"], text="使用者改过的"), c["sig"])
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(self.ran[0][0]["text"], "使用者改过的")
+
+    def test_execute_with_bad_arguments_or_wrong_tool(self):
+        c = chattools.propose("t_do", {"id": "a1"})["card"]
+        self.assertTrue(chattools.execute("t_do", {"id": ""}, c["sig"])["stale"])
+        self.assertFalse(chattools.execute("task_list", {}, c["sig"])["ok"])
+        self.assertFalse(chattools.execute("no_such", {}, c["sig"])["ok"])
+        self.assertEqual(self.ran, [])
+
+    def test_failure_and_exception_from_the_entry(self):
+        c = chattools.propose("t_do", {"id": "a1"})["card"]
+        self.state["result"] = {"ok": False, "msg": "入口说不行"}
+        r = chattools.execute("t_do", c["args"], c["sig"])
+        self.assertEqual((r["ok"], r["stale"], r["msg"]), (False, False, "入口说不行"))
+        self.state["result"] = RuntimeError("炸了")
+        r = chattools.execute("t_do", c["args"], c["sig"])
+        self.assertFalse(r["ok"])
+        self.assertNotIn("炸了", r["msg"])
+        self.assertIn("核对", r["msg"])
+
+    def test_again_is_passed_back_only_on_failure(self):
+        c = chattools.propose("t_do", {"id": "a1"})["card"]
+        self.state["result"] = {"ok": False, "msg": "讨论还没结束", "again": {"extra": {"force": True}, "button": "仍然派活"}}
+        r = chattools.execute("t_do", c["args"], c["sig"])
+        self.assertEqual(r["again"], {"extra": {"force": True}, "button": "仍然派活"})
+        self.state["result"] = {"ok": True, "msg": "好了", "again": {"extra": {}}}
+        self.assertIsNone(chattools.execute("t_do", c["args"], c["sig"])["again"])
+
+    def test_assist(self):
+        r = chattools.assist("t_do", {"id": "a1"})
+        self.assertEqual((r["ok"], r["text"], r["note"]), (True, "起草好的一段", "参考了一条"))
+        self.assertFalse(chattools.assist("task_list", {})["ok"])
+        chattools.register("t_plain", "没有辅助按钮", "", [], lambda a, env: {}, writes=True, preview=lambda a, env: {})
+        self.assertIn("没有这个按钮", chattools.assist("t_plain", {})["msg"])
+        self.assertEqual(self.ran, [])
 
 
 class TestConfOpsFeedback(Base):

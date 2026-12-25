@@ -1,7 +1,7 @@
-/* 对话页：打字问情况，助手用只读的工具看数据后回答。
+/* 对话页：打字问情况，助手用只读的工具看数据后回答；要动手的事出一张卡片，点了卡片上的按钮才执行。
  *
  * 只用对话自己的接口（/api/x/chat/…）。页面不写任何具体的工具、项目和设置：都由接口给。
- * 这一版只能问，不能动手：页面上没有任何会改东西的按钮。
+ * 卡片上的标题和各行是后台按参数写的，不是模型的话；模型的话画在卡片外面。确认只有点按钮这一种。
  * 后台返回的文字一律进 textContent，不当成网页内容。
  */
 (function () {
@@ -13,8 +13,10 @@
 
   var POLL_MS = 1500;
   var S = { root: null, top: null, log: null, foot: null, box: null, go: null, meter: null,
-    enabled: null, projects: [], sel: null, chats: [], chat: null, limits: {}, modelReady: true,
-    note: "", sig: "", seq: 0, timer: 0, opened: {} };
+    enabled: null, projects: [], sel: null, chats: [], chat: null, limits: {}, modelReady: true, writing: false,
+    note: "", sig: "", seq: 0, timer: 0, opened: {}, edits: {} };
+
+  var CARD_STATE = { running: "正在执行…", done: "✓ 已经执行", failed: "✗ 没有成功", declined: "没有做", stale: "没有执行，情况变了" };
 
   (function loadStyle() {
     document.head.appendChild(el("link", { rel: "stylesheet", href: "/x/chat.css" }));
@@ -39,6 +41,7 @@
       S.chats = r.chats || [];
       S.limits = r.limits || {};
       S.modelReady = r.model_ready !== false;
+      S.writing = r.writing === true;
       if (S.sel === null) {                       // 第一次进来：跟着顶栏选的项目
         var top = typeof X.project === "function" ? X.project() : "";
         S.sel = S.projects.indexOf(top) >= 0 ? top : "";
@@ -55,9 +58,31 @@
     return X.api("/api/x/chat/get?id=" + encodeURIComponent(id)).then(function (r) {
       if (!S.chat || S.chat.id !== id) return;
       if (r && r.enabled === false) { S.enabled = false; return draw(); }
-      if (r && r.ok && r.chat) { S.chat = r.chat; S.limits = r.chat.limits || S.limits; }
+      if (r && r.ok && r.chat) { S.chat = r.chat; S.limits = r.chat.limits || S.limits; S.writing = r.chat.writing === true; }
       else if (r && r.msg) { S.note = r.msg; S.chat.state = "idle"; }
       draw();
+    });
+  }
+
+  // 点卡片上的按钮：do 执行、skip 不做、help 辅助按钮。可以改的那一项带着框里现在的内容一起交上去
+  function press(card, act) {
+    if (busy()) return;
+    var input = null;
+    if (card.edit) {
+      var key = S.chat.id + "/" + card.id;
+      input = {};
+      input[card.edit.name] = Object.prototype.hasOwnProperty.call(S.edits, key) ? S.edits[key] : (card.edit.value || "");
+    }
+    var id = S.chat.id;
+    X.api("/api/x/chat/card", { id: id, card: card.id, act: act, input: input }).then(function (r) {
+      if (!S.chat || S.chat.id !== id) return;
+      if (r && r.enabled === false) { S.enabled = false; return draw(); }
+      if (r && r.chat) { S.chat = r.chat; S.writing = r.chat.writing === true; }
+      S.note = (!r || !r.ok) ? ((r && r.msg) || "没有成功") : "";
+      if (r && r.ok && card.edit) delete S.edits[id + "/" + card.id];        // 后台收下了：以后以后台存的为准
+      S.sig = "";
+      draw();
+      poll();
     });
   }
 
@@ -136,14 +161,61 @@
     return box;
   }
 
+  function drawCard(c) {
+    var key = S.chat.id + "/" + c.id;
+    var pending = c.state === "pending";
+    var kids = [el("div", { cls: "x-ch-ctitle", text: c.title })];
+    (c.lines || []).forEach(function (line) { kids.push(el("div", { cls: "x-ch-cline", text: line })); });
+    if (c.note) kids.push(el("div", { cls: "x-ch-cline x-ch-dim", text: c.note }));
+    if (c.edit) {
+      var now = Object.prototype.hasOwnProperty.call(S.edits, key) ? S.edits[key] : (c.edit.value || "");
+      if (pending) {
+        var box = el("textarea", { cls: "input x-ch-cedit", rows: "3", maxlength: String(c.edit.max || 200), spellcheck: "false",
+          placeholder: c.edit.label + (c.edit.must ? "（要填了才能点）" : "") });
+        box.value = now;
+        box.disabled = busy();
+        box.addEventListener("input", function () { S.edits[key] = box.value; });
+        kids.push(el("div", { cls: "x-ch-dim", text: c.edit.label + "（可以改）" }));
+        kids.push(box);
+      } else if (now) {
+        kids.push(el("div", { cls: "x-ch-cline", text: c.edit.label + "：\n" + now }));
+      }
+    }
+    if (pending) {
+      var off = busy() || !S.writing;
+      var btns = [
+        el("button", { cls: "btn sm", type: "button", text: c.button || "做", disabled: off, onclick: function () { press(c, "do"); } }),
+        el("button", { cls: "btn sm ghost", type: "button", text: "不做", disabled: off, onclick: function () { press(c, "skip"); } })
+      ];
+      if (c.helper && c.edit) btns.push(el("button", { cls: "btn sm ghost", type: "button", text: c.helping ? "正在起草…" : c.helper,
+        disabled: off, onclick: function () { press(c, "help"); } }));
+      kids.push(el("div", { cls: "x-ch-cbtns" }, btns));
+      if (!S.writing) kids.push(el("div", { cls: "x-ch-dim", text: "对话里的动手没有开启，这张卡片现在点不了。" }));
+      if (c.msg) kids.push(el("div", { cls: "x-ch-cline x-ch-warn", text: c.msg }));      // 入口让再确认一次、或者起草的备注
+    } else {
+      kids.push(el("div", { cls: "x-ch-cres x-ch-c-" + c.state, text: (CARD_STATE[c.state] || c.state) + (c.msg ? "：" + c.msg : "") }));
+      if (c.tool === "op_run" && (c.state === "done" || c.state === "failed")) {
+        kids.push(el("div", { cls: "x-ch-cbtns" }, [el("button", { cls: "btn sm ghost", type: "button", text: "去指令页", onclick: function () { X.show("command"); } })]));
+      }
+    }
+    return el("div", { cls: "x-ch-card x-ch-card-" + c.state }, kids);
+  }
+
   function drawTurn(t, last) {
-    var waiting = last && busy();
+    var waiting = last && busy() && !(S.chat.turns || []).some(function (x) {
+      return (x.cards || []).some(function (c) { return c.state === "running" || c.helping; });
+    });
     var kids = [el("div", { cls: "x-ch-user", text: t.user })];
     var ans = [];
-    (t.calls || []).forEach(function (c, i) { ans.push(drawCall(c, S.chat.id + "/" + t.n + "/" + i)); });
+    (t.calls || []).forEach(function (c, i) {
+      if (c.card && c.ok) return;                       // 出成了的卡片画在下面，这里不重复
+      if (c.card) return ans.push(el("div", { cls: "x-ch-dim x-ch-failed", text: (c.label || c.tool) + " · 没有出卡片：" + (c.msg || "原因不明") }));
+      ans.push(drawCall(c, S.chat.id + "/" + t.n + "/" + i));
+    });
     if (t.say) ans.push(el("div", { cls: "x-ch-say" + (t.kind === "error" ? " x-ch-failed" : ""), text: t.say }));
+    (t.cards || []).forEach(function (c) { ans.push(drawCard(c)); });
     if (waiting) ans.push(el("div", { cls: "x-ch-dim", text: (t.calls || []).length ? "查到了一些，正在接着想…" : "正在想…" }));
-    if (t.kind === "op") ans.push(el("button", { cls: "btn sm", type: "button", text: "去指令页", onclick: function () { X.show("command"); } }));
+    if (t.kind === "op" && !(t.cards || []).length) ans.push(el("button", { cls: "btn sm", type: "button", text: "去指令页", onclick: function () { X.show("command"); } }));
     if (t.cannot) ans.push(el("div", { cls: "x-ch-dim", text: "这件事现在在对话里做不到，已经记了一笔。" }));
     if (t.cost) ans.push(el("div", { cls: "x-ch-dim", text: "这一句花费 " + money(t.cost) }));
     kids.push(el("div", { cls: "x-ch-ans" }, ans));
@@ -157,7 +229,9 @@
     var turns = (S.chat && S.chat.turns) || [];
     if (!turns.length) {
       S.log.appendChild(el("div", { cls: "x-ch-dim x-ch-note", text: "问一句试试，例如：现在有什么要我处理的？有哪些任务出错了？某个设置现在是多少？" }));
-      S.log.appendChild(el("div", { cls: "x-ch-dim x-ch-note", text: "现在只能问，不能让它动手：派活、处理任务、改设置还要到各自的页面去做。" }));
+      S.log.appendChild(el("div", { cls: "x-ch-dim x-ch-note", text: S.writing
+        ? "也可以让它动手：派活、处理任务、改设置等。要动手的事会先出一张卡片，写明要做什么，你点了才执行；打字说好不算。"
+        : "现在只能问，不能让它动手：派活、处理任务、改设置还要到各自的页面去做。" }));
     }
     turns.forEach(function (t, i) { S.log.appendChild(drawTurn(t, i === turns.length - 1)); });
     if (atEnd || busy()) S.log.scrollTop = S.log.scrollHeight;
@@ -177,7 +251,7 @@
 
   function draw() {
     if (!S.root) return;
-    var sig = JSON.stringify([S.enabled, S.projects, S.sel, S.chats, S.chat, S.note, S.limits, S.modelReady]);
+    var sig = JSON.stringify([S.enabled, S.projects, S.sel, S.chats, S.chat, S.note, S.limits, S.modelReady, S.writing]);
     if (sig === S.sig) return;
     S.sig = sig;
     var off = S.enabled === false;
@@ -212,7 +286,8 @@
       return;
     }
     // 面板每次刷新数据都会走到这里：对话不跟着面板数据变，只在闲着的时候顺手更新一下清单
-    if (!busy() && document.activeElement !== S.box) load();
+    var a = document.activeElement;
+    if (!busy() && !(a && S.root.contains(a) && a.tagName === "TEXTAREA")) load();
   }
 
   X.chat = { open: open };

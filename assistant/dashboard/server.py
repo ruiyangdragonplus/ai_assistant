@@ -2510,6 +2510,8 @@ extend.bind(snapshot=lambda: snapshot(), my_projects=lambda: my_projects(), all_
             auto_payload=lambda: autorun.payload(), promises_payload=lambda direction="out": promises.payload(direction),
             reopen_payload=lambda: reopen.payload(), desk_payload=lambda: deskwork.payload(),
             mine=lambda: ownership(snapshot()),
+            mark_handled=lambda ids: mark_req_handled(ids), promise_api=lambda op, body: promise_api(op, body),
+            reply_api=lambda action, body: reply_api(action, body),
             # 只问一句、不带任何工具的模型调用：返回 (成不成, 文本, 花费)
             ask_model=lambda prompt, timeout=120: (lambda r: (r[0], r[1], r[3]))(
                 agent.call_claude(prompt, HERE, tools=False, timeout=timeout)))

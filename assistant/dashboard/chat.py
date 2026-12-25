@@ -1,4 +1,4 @@
-"""对话入口（第一版：能问）。使用者在面板里打字问情况，助手用只读的工具看数据后回答。
+"""对话入口。使用者在面板里打字，助手用只读的工具看数据后回答；要动手的事先出卡片，使用者点了才执行。
 
 - 模型不带工具：它只能在回话里请求 chattools 里登记的工具，由后台执行，结果再交回给它。
 - 工具的结果里有别人写的文字，一律包成资料块；使用者自己说的话是指令，不进资料块。
@@ -6,7 +6,8 @@
 - 模型调用经一个函数：给提示词，返回 (成不成, 文本, 花费)。测试注入假的；平时用后台交到扩展点上的 ask_model
   （公用的模型入口，不带工具）。两个都没有时如实说没有接上。
 - 默认关。关着时所有接口返回「对话没有开启」，不调模型。
-- 这一版不动手：没有会改东西的工具，也不在对话里执行标准操作。
+- 动手另有一个开关（chat.write_tools，默认关）。开着时模型可以请求会改东西的工具，但请求只会变成一张卡片：
+  卡片上的文字由后台按参数写；确认只认点按钮，打字不算；点了以后后台再查一遍才执行。卡片不会自己执行。
 """
 import json
 import os
@@ -16,6 +17,7 @@ import threading
 import time
 
 import chattools
+import chatwrite      # noqa: F401  import 时登记会改东西的工具
 import conf
 import extend
 import material
@@ -23,7 +25,12 @@ import opcatalog
 import store
 
 OFF_MSG = "对话没有开启"
+WRITE_OFF_MSG = "对话里的动手没有开启"
 BUSY_MSG = "上一句还在处理，等它答完再说"
+CARD_SAY = "要做的事在下面的卡片里，点了才会执行。"
+RESTART_CARD_MSG = "执行到一半后台重启了，结果不确定，请到对应的页面核对"
+CARD_STATES = {"pending": "待确认，使用者还没有点", "running": "正在执行", "done": "已经执行", "failed": "没有成功",
+               "declined": "使用者点了不做", "stale": "没有执行，情况变了"}
 DIR_NAME = "chats"
 KEEP = 50                    # 最多保留最近多少次对话
 TEXT_LEN, SAY_LEN = 1000, 2000
@@ -49,6 +56,9 @@ conf.define("chat.max_items", 20, scope="personal", check=_between(5, 100), labe
 conf.define("chat.quick_extra", 4, scope="personal", check=_between(0, 20), label="对话：多短的一句话直接当成标准操作",
             help="一句话里除了标准操作的叫法以外，剩下的字不超过这个数，就不调模型，直接认作那个标准操作。")
 
+conf.define("chat.write_tools", False, scope="personal", label="对话：能动手",
+            help="开着时助手可以提出会改东西的动作（派活、处理任务、改设置等）。每个动作先出一张卡片，你点了才执行。关着时只能问。")
+conf.define("chat.max_cards_per_turn", 3, scope="personal", check=_between(1, 10), label="对话：一句话里最多出几张卡片")
 conf.define("chat.model_timeout", 120, scope="personal", check=_between(20, 600), label="对话：等模型回话最多等多少秒")
 
 DEPS = {}       # 测试往这里放假的 model。空着时用后台交到扩展点上的 ask_model；那个也没有，就是「没有接上」
@@ -73,6 +83,10 @@ def model_ready():
 
 def enabled():
     return bool(conf.get("chat.enabled"))
+
+
+def writing():
+    return enabled() and bool(conf.get("chat.write_tools"))
 
 
 def limits():
@@ -110,12 +124,17 @@ def parse(text):
 
 # ---------- 提示词 ----------
 
-_ROLE = """你是使用者的工作助手，在面板的对话里回答使用者的问题。
+_ROLE_HEAD = """你是使用者的工作助手，在面板的对话里回答使用者的问题。
 规则：
-- 你看不到面板，只能通过下面列出的工具看数据。需要数据时先请求工具，拿到结果再回答。
-- 现在你只能看，不能动手：不能派活、不能处理任务、不能改设置、不能发消息、不能执行标准操作。使用者要你动手时，如实说现在在对话里做不到，并把 cannot 写成 true。
-- 只有使用者要你动手的时候才提「做不到」；使用者只是问情况时，回答完就结束，不用再提醒你不能动手。
-- 只说工具结果里有的事。结果里没有的，说不知道，不要编。
+- 你看不到面板，只能通过下面列出的工具看数据。需要数据时先请求工具，拿到结果再回答。"""
+_RULES_READ = """- 现在你只能看，不能动手：不能派活、不能处理任务、不能改设置、不能发消息、不能执行标准操作。使用者要你动手时，如实说现在在对话里做不到，并把 cannot 写成 true。
+- 只有使用者要你动手的时候才提「做不到」；使用者只是问情况时，回答完就结束，不用再提醒你不能动手。"""
+_RULES_WRITE = """- 「会改东西的工具」不会直接执行：你请求以后，页面上出一张卡片，写明要做什么，使用者点了卡片上的按钮才执行。你不能替使用者确认。
+- 使用者打字说「好」「可以」「确认」不算确认。这时告诉他要点卡片上的按钮，不要再出一张同样的卡片。
+- 出了卡片只能说卡片出好了、点了才会执行，不要说「已经做了」。卡片后来的结果写在「前面的对话」里。
+- 要对哪个对象动手，编号必须来自工具结果或者前面的对话，不许自己编。不确定是哪一个，就先用只读的工具查，或者问使用者。
+- 没有任何工具能办的事，如实说做不到，并把 cannot 写成 true。"""
+_RULES_TAIL = """- 只说工具结果里有的事。结果里没有的，说不知道，不要编。
 - 用简短的中文回答，第一句就直接回答问题，不要加「结论：」这类开头。页面按纯文字显示：不要用星号、井号、反引号这类排版记号；可以分行，可以用「1. 2. 3.」编号。"""
 
 _FORMAT = """只输出一个 JSON 对象，不要输出别的内容：
@@ -123,14 +142,15 @@ _FORMAT = """只输出一个 JSON 对象，不要输出别的内容：
 - 需要看数据：在 calls 里写要用的工具，一次最多 3 个，这时 say 可以留空。
 - 已经可以回答：calls 留空，在 say 里回答。
 - 使用者要的事你做不到：calls 留空，在 say 里如实说明，cannot 写 true。"""
+_FORMAT_WRITE = "\n- 要动手：在 calls 里写会改东西的工具。它不会立刻执行，页面上会出一张卡片等使用者点。"
 
-_KIND_NAMES = {"text": "文字", "int": "整数", "project": "登记过的项目名"}
+_KIND_NAMES = {"text": "文字", "int": "整数", "project": "登记过的项目名", "value": "是否、数字或文字"}
 
 
-def _tool_lines():
+def _tool_lines(writes=False):
     out = []
     for t in chattools.describe():
-        if t["writes"]:
+        if t["writes"] != writes:
             continue
         ps = []
         for p in t["params"]:
@@ -140,8 +160,32 @@ def _tool_lines():
     return "\n".join(out)
 
 
+def _is_write(name):
+    return bool((chattools.TOOLS.get(name) or {}).get("writes"))
+
+
+def _card_text(c):
+    return f"卡片「{c['title']}」：{CARD_STATES.get(c['state'], c['state'])}" + (f"（{c['msg']}）" if c.get("msg") else "")
+
+
+def _items_brief(t, limit):
+    """一轮里只读工具结果的编号和标题：下一句话里使用者说「第二条」「那个任务」时，模型要靠它对上对象。"""
+    rows = []
+    for c in t.get("calls") or []:
+        for i in (c.get("items") or []) if c.get("ok") else []:
+            ident = i.get("id") or i.get("key") or i.get("name")
+            if ident:
+                more = [str(i.get(k)) for k in ("title", "label", "summary", "status", "what") if i.get(k)]
+                rows.append(f"{c.get('label') or c['tool']}｜编号 {ident}｜" + "｜".join(more[:3]))
+    return rows[:limit]
+
+
 def _result_text(c):
     head = f"工具 {c['tool']}（参数 {json.dumps(c.get('args') or {}, ensure_ascii=False, sort_keys=True)}）"
+    if c.get("card"):
+        if c.get("ok"):
+            return f"{head}：已经出了一张待确认的卡片，等使用者点按钮，还没有执行。"
+        return f"{head}：没有出卡片。原因：" + (material.wrap("面板数据", c.get("msg") or "原因不明") or "原因不明")
     if not c.get("ok"):
         return f"{head}没有执行：{c.get('msg') or '原因不明'}"
     lines = "\n".join(json.dumps(i, ensure_ascii=False, sort_keys=True) for i in c.get("items") or [])
@@ -155,14 +199,28 @@ def _result_text(c):
 def build_prompt(rec, turn, extra=""):
     """组这一轮交给模型的提示词。turn 是正在处理的这一轮（已经执行过的工具在 turn["calls"] 里）。"""
     keep = int(conf.get("chat.history_turns"))
+    wr = writing()
     past = [t for t in rec["turns"] if t is not turn and t["n"] < turn["n"]][-keep:]
     hist = []
     for t in past:
         hist.append("使用者：" + t["user"])
-        used = "、".join(dict.fromkeys(c["label"] or c["tool"] for c in t.get("calls") or [] if c.get("ok")))
+        used = "、".join(dict.fromkeys(c["label"] or c["tool"] for c in t.get("calls") or [] if c.get("ok") and not c.get("card")))
         hist.append("助手：" + (t.get("say") or "（没有回话）") + (f"（用过的工具：{used}）" if used else ""))
+        if wr:              # 卡片的标题和结果、条目的标题里有别人写的文字：放进资料块
+            cards = material.wrap("面板数据", "\n".join(_card_text(c) for c in t.get("cards") or []))
+            if cards:
+                hist.append("这一轮出的卡片和现在的状态：\n" + cards)
+            if t is past[-1]:
+                items = material.wrap("面板数据", "\n".join(_items_brief(t, int(conf.get("chat.max_items")))))
+                if items:
+                    hist.append("这一轮工具结果里的条目（要动手时用这里的编号）：\n" + items)
     projects = _projects()
-    parts = [_ROLE, material.brief(), "## 你能用的工具\n" + _tool_lines(),
+    tools = _tool_lines()
+    if wr:
+        tools = "### 只读的工具（立刻执行，结果会交给你）\n" + tools + \
+                "\n\n### 会改东西的工具（只出卡片，使用者点了才执行）\n" + (_tool_lines(True) or "（现在没有）")
+    role = "\n".join([_ROLE_HEAD, _RULES_WRITE if wr else _RULES_READ, _RULES_TAIL])
+    parts = [role, material.brief(), "## 你能用的工具\n" + tools,
              "## 项目\n登记过的项目：" + ("、".join(projects) if projects else "还没有") +
              "\n使用者现在选的项目：" + (rec.get("project") or "没有选"),
              "## 前面的对话\n" + ("\n".join(hist) if hist else "（这是第一句）"),
@@ -171,7 +229,7 @@ def build_prompt(rec, turn, extra=""):
         parts.append("## 这一句里你已经拿到的工具结果\n" + "\n\n".join(_result_text(c) for c in turn["calls"]))
     if extra:
         parts.append(extra)
-    parts.append("## 输出格式\n" + _FORMAT)
+    parts.append("## 输出格式\n" + _FORMAT + (_FORMAT_WRITE if wr else ""))
     return "\n\n".join(parts)
 
 
@@ -227,7 +285,7 @@ def _new(project, now):
 
 
 def view(rec):
-    return dict(rec, limits=limits()) if rec else None
+    return dict(rec, limits=limits(), writing=writing()) if rec else None
 
 
 # ---------- 一轮 ----------
@@ -258,7 +316,7 @@ def begin(cid, text, project, now=None):
         rec["project"] = project
         rec["state"] = "busy"
         rec["turns"].append({"n": len(rec["turns"]) + 1, "ts": now, "user": text, "kind": "chat", "say": "", "op": "",
-                             "calls": [], "cost": 0.0, "cannot": False})
+                             "calls": [], "cards": [], "cost": 0.0, "cannot": False})
         _save(rec)
         if fresh:
             _prune()
@@ -294,6 +352,48 @@ def _run_calls(turn, calls, budget):
                               "count": len(got["items"]), "items": got["items"], "note": got["note"]})
 
 
+def _env(rec, card=None):
+    return {"project": rec.get("project") or "", "max_items": conf.get("chat.max_items"),
+            "extra": dict((card or {}).get("extra") or {})}
+
+
+def _all_cards(rec):
+    return [c for t in rec["turns"] for c in t.get("cards") or []]
+
+
+def _propose(rec, turn, calls):
+    """把模型请求的会改东西的工具变成卡片。什么都不执行。返回这一次新出了几张。
+    每个请求都在 turn["calls"] 里留一条（带 card 标记），下一次调模型时告诉它出没出成、为什么。"""
+    made = 0
+    for c in calls:
+        label = (chattools.TOOLS.get(c["tool"]) or {}).get("label", "")
+        note = {"tool": c["tool"], "label": label, "args": c["args"], "ok": False, "msg": "", "count": 0, "items": [],
+                "note": "", "card": True}
+        cards = turn.setdefault("cards", [])
+        if not writing():
+            note["msg"] = WRITE_OFF_MSG
+        elif len(cards) >= conf.get("chat.max_cards_per_turn"):
+            note["msg"] = "这一句的卡片数到上限了"
+        else:
+            got = chattools.propose(c["tool"], c["args"], _env(rec))
+            same = got["ok"] and any(x["tool"] == got["tool"] and x["args"] == got["card"]["args"] and x["state"] == "pending"
+                                     for x in _all_cards(rec))
+            if same:
+                note["msg"] = "同样的卡片已经出过了，还在等使用者点"
+            elif not got["ok"]:
+                note["msg"] = got["msg"]
+            else:
+                k = got["card"]
+                cards.append({"id": f"c{len(_all_cards(rec)) + 1}", "tool": got["tool"], "label": got["label"], "args": k["args"],
+                              "title": k["title"], "lines": k["lines"], "note": k["note"], "sig": k["sig"], "edit": k["edit"],
+                              "helper": k["helper"], "button": k["button"], "extra": {}, "state": "pending", "msg": "",
+                              "ts": time.time(), "done_ts": 0})
+                note["ok"] = True
+                made += 1
+        turn["calls"].append(note)
+    return made
+
+
 def _answer(rec, turn, deps):
     model = _model(deps)
     if model is None:
@@ -325,13 +425,22 @@ def _answer(rec, turn, deps):
         turn["say"], turn["cannot"] = p["say"], p["cannot"]
         if not p["calls"]:
             return
-        if last:
-            turn["say"] = (turn["say"] + "\n" if turn["say"] else "") + "（这一句查的次数到上限了，上面是已经查到的。）"
+        reads = [c for c in p["calls"] if not _is_write(c["tool"])]
+        writes = [c for c in p["calls"] if _is_write(c["tool"])]
+        before = len(turn["calls"])
+        made = _propose(rec, turn, writes) if writes else 0
+        if writes and not reads and made:       # 只提出了要动手的事，卡片也出了：这一句到此结束，不再调模型
+            turn["say"] = turn["say"] or CARD_SAY
             return
-        if rec["cost"] >= limit:
-            turn["say"] = (turn["say"] + "\n" if turn["say"] else "") + "（这次对话的花费到上限了，没有继续查。）"
+        why = "；".join(c["msg"] for c in turn["calls"][before:] if c.get("card") and not c["ok"])
+        stop = "这一句查的次数到上限了，上面是已经查到的。" if last and reads else \
+            "这次对话的花费到上限了，没有继续查。" if rec["cost"] >= limit and reads else ""
+        if last or rec["cost"] >= limit:
+            tail = [stop] + (["有的事没有出成卡片：" + why] if why else [])
+            tail = "".join(f"（{x}）" for x in tail if x)
+            turn["say"] = (turn["say"] + "\n" if turn["say"] and tail else turn["say"]) + tail
             return
-        _run_calls(turn, p["calls"], budget)
+        _run_calls(turn, reads, budget)
         _save(rec)                       # 页面定时来取进展：查到哪一步了看得见
 
 
@@ -344,9 +453,17 @@ def work(cid, deps=None):
     turn = rec["turns"][-1]
     try:
         decl = _quick_op(turn["user"], rec.get("project") or "")
-        if decl:
+        if decl:                              # 不调模型。动手开着就直接出「执行标准操作」的卡片
             turn["kind"], turn["op"] = "op", decl["name"]
-            turn["say"] = f"这是标准操作「{decl['name']}」。在对话里直接执行还没有做，可以到指令页执行。"
+            head, made = f"这是标准操作「{decl['name']}」。", 0
+            if writing():
+                args = dict({"name": decl["name"]}, **({"project": rec["project"]} if rec.get("project") else {}))
+                made = _propose(rec, turn, [{"tool": "op_run", "args": args}])
+            if made:
+                turn["say"] = head + CARD_SAY
+            else:
+                why = next((c["msg"] for c in turn["calls"] if c.get("card") and not c["ok"]), "") if writing() else ""
+                turn["say"] = head + (why + "。" if why else "对话里的动手没有开启，") + "可以到指令页执行。"
         else:
             _answer(rec, turn, deps if deps is not None else DEPS)
             if turn["cannot"]:
@@ -373,13 +490,104 @@ def turn(cid, text, project, deps=None, now=None):
     return work(rec["id"], deps), ""
 
 
+# ---------- 卡片上的按钮 ----------
+
+def _find_card(rec, card_id):
+    return next((c for c in _all_cards(rec) if c.get("id") == card_id), None)
+
+
+def card_act(cid, card_id, act, given=None, now=None):
+    """使用者点了卡片上的按钮：do 执行、skip 不做、help 辅助按钮。这里只做检查和记状态，不执行。
+    返回 (对话记录, 不能继续的原因, 要不要接着调 card_work)。"""
+    if not enabled():
+        return None, OFF_MSG, False
+    with _mu:
+        rec = get(cid)
+        if not rec:
+            return None, "没有这次对话，可能已经被清掉了", False
+        if not writing():
+            return rec, WRITE_OFF_MSG, False
+        card = _find_card(rec, card_id)
+        if not card:
+            return rec, "没有这张卡片", False
+        if act not in ("do", "skip", "help"):
+            return rec, "不认识的按钮", False
+        if card["state"] != "pending":
+            return rec, "这张卡片现在是「" + CARD_STATES.get(card["state"], card["state"]) + "」，不能再点", False
+        if rec.get("state") == "busy":
+            return rec, "上一件事还在处理，等它有了结果再点", False
+        if act == "help" and not (card.get("helper") and card.get("edit")):
+            return rec, "这张卡片没有这个按钮", False
+        e = card.get("edit")
+        if e and isinstance(given, dict) and isinstance(given.get(e["name"]), str):   # 只收卡片声明过可以改的那一项
+            e["value"] = given[e["name"]].strip()[:int(e["max"])]
+            if e["value"]:
+                card["args"][e["name"]] = e["value"]
+            else:
+                card["args"].pop(e["name"], None)
+        if act == "do" and e and e.get("must") and not e.get("value"):
+            return rec, f"「{e['label']}」还是空的，先填上再点", False
+        if act == "skip":
+            card.update(state="declined", done_ts=now if now is not None else time.time())
+            _save(rec)
+            return rec, "", False
+        card["state"] = "running" if act == "do" else "pending"
+        card["helping"] = act == "help"
+        card["msg"] = ""
+        rec["state"] = "busy"
+        _save(rec)
+    return rec, "", True
+
+
+def card_work(cid, card_id, act):
+    """card_act 放行以后调：真正执行（或者跑辅助按钮）。做完把对话改回空闲。"""
+    with _mu:
+        rec = get(cid)
+    card = _find_card(rec, card_id) if rec else None
+    if not card or rec.get("state") != "busy":
+        return rec
+    try:
+        if act == "help":
+            got = chattools.assist(card["tool"], card["args"], _env(rec, card))
+            if got["ok"]:
+                e = card["edit"]
+                e["value"] = got["text"].strip()[:int(e["max"])]
+                card["args"][e["name"]] = e["value"]
+                card["msg"] = got["note"]
+            else:
+                card["msg"] = "没有起草出来：" + (got["msg"] or "原因不明")
+        elif card["state"] == "running":
+            got = chattools.execute(card["tool"], card["args"], card["sig"], _env(rec, card))
+            if got["again"]:           # 入口要求再确认一次：回到待确认，按钮换成入口给的那个
+                card.update(state="pending", extra=got["again"]["extra"], button=got["again"]["button"])
+            else:
+                card.update(state="done" if got["ok"] else "stale" if got["stale"] else "failed", done_ts=time.time())
+            card["msg"] = got["msg"]
+    except Exception as ex:
+        extend.note_error("chat:card", ex)
+        if card["state"] == "running":
+            card.update(state="failed", msg="执行的时候出错了，结果不确定，请到对应的页面核对", done_ts=time.time())
+    finally:
+        card["helping"] = False
+        rec["state"] = "idle"
+        with _mu:
+            _save(rec)
+    return rec
+
+
 def recover():
-    """后台重启以后：上次停在处理中的对话，那一句不会再有结果了，如实标出来。"""
+    """后台重启以后：上次停在处理中的对话，那一句不会再有结果了，如实标出来。
+    执行到一半的卡片记成没有成功、提示去核对，不改回待确认：不知道入口做到了哪一步，不能让使用者再点一次。"""
     n = 0
     for cid in _ids():
         rec = get(cid)
         if rec and rec.get("state") == "busy":
-            if rec["turns"]:
+            cards = [c for c in _all_cards(rec) if c.get("state") == "running" or c.get("helping")]
+            for c in cards:
+                if c["state"] == "running":
+                    c.update(state="failed", msg=RESTART_CARD_MSG, done_ts=time.time())
+                c["helping"] = False
+            if rec["turns"] and not cards:
                 rec["turns"][-1].update(kind="error", say="处理到一半后台重启了，这句话没有答完。请再问一次。")
             rec["state"] = "idle"
             _save(rec)
@@ -412,6 +620,19 @@ def api_send(query, body):
     return 200, {"ok": True, "enabled": True, "chat": view(rec)}
 
 
+@extend.route("POST", "/api/x/chat/card")
+def api_card(query, body):
+    if not enabled():
+        return _off()
+    cid, card_id, act = str(body.get("id") or ""), str(body.get("card") or ""), str(body.get("act") or "")
+    rec, err, go = card_act(cid, card_id, act, body.get("input"))
+    if err:
+        return 200, {"ok": False, "enabled": True, "msg": err, "chat": view(rec)}
+    if go:
+        _spawn(lambda: card_work(cid, card_id, act))
+    return 200, {"ok": True, "enabled": True, "chat": view(rec)}
+
+
 @extend.route("GET", "/api/x/chat/get")
 def api_get(query, body):
     if not enabled():
@@ -425,7 +646,7 @@ def api_list(query, body):
     if not enabled():
         return _off()
     return 200, {"ok": True, "enabled": True, "chats": list_all(), "projects": _projects(), "limits": limits(),
-                 "model_ready": model_ready()}
+                 "model_ready": model_ready(), "writing": writing()}
 
 
 @extend.route("GET", "/api/x/chat/tools")

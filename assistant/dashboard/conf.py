@@ -187,14 +187,21 @@ def _target(scope, key, project):
     return d, ""
 
 
-def put(scope, key, value, project=None, by="button"):
+def problem(scope, key, value, project=None):
+    """只检查不保存：这个值存不存得进这一层。存不进返回原因，存得进返回空串。和 put() 用的是同一套检查。"""
     d, err = _target(scope, key, project)
     if not d:
-        return False, err
-    value = _coerce(d, value)
-    err = _problem(d, value)
+        return err
+    err = _problem(d, _coerce(d, value))
+    return f"「{d['label']}」{err}" if err else ""
+
+
+def put(scope, key, value, project=None, by="button"):
+    err = problem(scope, key, value, project)
     if err:
-        return False, f"「{d['label']}」{err}"
+        return False, err
+    d = _DEFS[key]
+    value = _coerce(d, value)
     old = get(key, project if scope == "project" else None)
     _write(scope, project if scope == "project" else None, lambda vals: vals.__setitem__(key, value))
     _log(key, scope, project if scope == "project" else "", old, value, by)
