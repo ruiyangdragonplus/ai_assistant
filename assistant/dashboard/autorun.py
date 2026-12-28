@@ -40,6 +40,7 @@ import rules
 import compilecheck
 import platform_compat
 import repo_policy
+import workday
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = platform_compat.default_data_dir()
@@ -64,6 +65,13 @@ DEFAULT_SETTINGS = {
     "start_confirm": {"req": True, "jira": True, "build": True, "res": True, "reopen": True},   # 自动派的活开工前要我在钉钉确认        # QA 打回（Jira 重开 / 已完成需求群里说没改好）自动续做（仍受项目白名单限制）
     "res_settle_min": 10,
     "card_approve": True,       # 进入待审时往我的钉钉单聊发审批卡片，手机上点通过 / 打回 / 放弃
+    "quiet_on": False,          # 免打扰：时段内不往钉钉单聊发审批卡片（待审核、确认开工），时段结束后自动补发
+    "quiet_work": "window",     # 工作日：window 按时段 / all 全天 / off 不免打扰
+    "quiet_start": "22:00",     # 开始晚于结束 = 当天结束时间之前和开始时间之后
+    "quiet_end": "09:00",
+    "quiet_rest": "window",     # 节假日（周末和法定假日，调休上班日算工作日），取值同上
+    "quiet_rest_start": "22:00",
+    "quiet_rest_end": "09:00",
     "inplace": True,            # 需求 / Jira / 手动任务直接在项目主仓库开任务分支修改、验证（关掉则退回独立 worktree）
     "compile_check": True,      # 改完先编译（Roslyn 重编改动的程序集），失败自动让 Claude 修
     "compile_fix_rounds": 2,    # 编译失败时最多自动修几轮       # 美术库这么多分钟没有新提交，才认为这一波推完了
@@ -127,7 +135,8 @@ def _ask_start(tid):
     time.sleep(0.5)
     t = S["tasks"].get(tid)
     ledger(tid, "await_confirm", True, f"{CATS.get(cat_of(t), cat_of(t))}：等你在钉钉确认开工")
-    agent.notify("Claude - 等你确认开工", t["title"][:40], f"{CATS.get(cat_of(t), '')} · {t.get('project') or ''}，钉钉里点「确认开工」后才执行",
+    where = "免打扰时段，钉钉卡片稍后补发；急的话在面板里确认开工" if in_quiet() else "钉钉里点「确认开工」后才执行"
+    agent.notify("Claude - 等你确认开工", t["title"][:40], f"{CATS.get(cat_of(t), '')} · {t.get('project') or ''}，{where}",
                  f"Claude 请确认：{t.get('project') or ''}有一个{CATS.get(cat_of(t), '自主任务')}等你确认开工")
     if HOOKS.get("send_start_card"):
         HOOKS["send_start_card"](t)
@@ -197,6 +206,8 @@ def load():
     S.setdefault("waiting", {})
     S.setdefault("auth_log", [])
     for t in S["tasks"].values():
+        if isinstance(t.get("final"), dict):
+            normalize_final(t["final"])         # 旧版本存下来的结论可能类型不对
         if t.get("status") in ("running", "applying"):
             t["status"], t["error"] = "error", "后台重启，执行被中断（worktree 保留，可打回让它继续）"
         elif t.get("status") == "diagnosing":
@@ -314,6 +325,7 @@ def payload():
         waiting = sorted(S["waiting"].values(), key=lambda w: w.get("first_seen", ""), reverse=True)
         return {"settings": S["settings"], "tasks": json.loads(json.dumps(tasks)), "waiting": json.loads(json.dumps(waiting)), "today_cost": round(today_cost(), 3),
                 "today_tokens": today_tokens(), "ledger_today": led[-80:], "action_names": ACTION_NAMES,
+                "today": workday.describe(datetime.now().date()),
                 "authz": describe_authz(), "auth_log": json.loads(json.dumps(S.get("auth_log", [])[-60:])),
                 "ai_purposes": [{"key": k, "name": n, "builtin": b or "", "model": agent.model_for(k)} for k, n, b in agent.AI_PURPOSES],
                 "ai_model_hints": agent.MODEL_HINTS}
@@ -350,6 +362,23 @@ def _merge_authz(st, patch):
         st["projects"] = list(dict.fromkeys(str(x).strip() for x in (patch["projects"] or []) if str(x).strip()))
 
 
+def in_quiet(at=None):
+    """现在是否免打扰：只看当天算工作日还是节假日，用对应那套设置（周五深夜按工作日，过了零点按周六）。
+    时段含开始、不含结束；开始晚于结束表示跨夜；两者相同视为没有设置"""
+    at = at or datetime.now()
+    st = S["settings"]
+    if not st.get("quiet_on"):
+        return False
+    work = workday.is_workday(at.date())
+    mode = st.get("quiet_work" if work else "quiet_rest") or "window"
+    if mode != "window":
+        return mode == "all"
+    pre = "quiet_" if work else "quiet_rest_"
+    a, b = st.get(pre + "start") or "", st.get(pre + "end") or ""
+    cur = at.strftime("%H:%M")
+    return a <= cur < b if a <= b else cur >= a or cur < b
+
+
 def update_settings(patch):
     with lock:
         st = S["settings"]
@@ -362,8 +391,14 @@ def update_settings(patch):
             if k == "compile_fix_rounds":
                 st[k] = max(0, min(5, int(v)))
             elif k in ("ready_check", "follow_updates", "build_only_mine", "compile_check", "card_approve", "inplace",
-                       "keep_unassigned"):
+                       "keep_unassigned", "quiet_on"):
                 st[k] = bool(v)
+            elif k in ("quiet_work", "quiet_rest"):
+                if v in ("window", "all", "off"):
+                    st[k] = v
+            elif k in ("quiet_start", "quiet_end", "quiet_rest_start", "quiet_rest_end"):
+                if re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(v)):
+                    st[k] = str(v)
             elif k == "res_settle_min":
                 st[k] = max(0, min(240, int(v)))
             elif k == "settle_min":
@@ -1129,6 +1164,24 @@ def claude_cmd(t, prompt, resume=None, claude_json=None):
 FORMAT_HINT = "Claude 没有按约定格式给出结论（缺少 ```json 结论块，或结论块不是合法 JSON），请人工核对改动后再决定是否通过"
 
 
+def normalize_final(v):
+    """把结论各字段归一成约定的类型：Claude 偶尔会把数组字段写成一整段话（或反过来），
+    原样存下来会让审批弹窗渲染时抛错、钉钉卡片一个字一行。没给的字段不补。"""
+    def text(x):
+        return x if isinstance(x, str) else json.dumps(x, ensure_ascii=False)
+
+    for k in ("changes", "verify", "questions"):
+        if k in v:
+            raw = v[k]
+            items = raw if isinstance(raw, list) else raw.splitlines() if isinstance(raw, str) else [raw]
+            v[k] = [s for s in (text(x).strip() for x in items if x is not None) if s]
+    for k in ("summary", "reply_draft", "jira_comment"):
+        if k in v and not isinstance(v[k], str):
+            raw = v[k]
+            v[k] = "\n".join(text(x) for x in raw) if isinstance(raw, list) else "" if raw is None else text(raw)
+    return v
+
+
 def parse_final(text):
     """取最后一个 ```json 结论块。取不到 / 解析不了时不能当成「做完了」——
     否则半成品会被当成 done 走 L1 自动合并，这里一律判为 need_info 等人工确认。"""
@@ -1140,7 +1193,7 @@ def parse_final(text):
         try:
             v = json.loads(m.group(1))
             if isinstance(v, dict):
-                return v
+                return normalize_final(v)
         except ValueError:
             pass
     lines = text.strip().splitlines()
@@ -2339,6 +2392,7 @@ def _try_jira_start(t, tid, reason="开工", allow_reopen=False):
         if ok_js:
             with lock:
                 t["jira_started_at"] = now()
+                t.pop("jira_resolved_at", None)      # 打回后重新开工
                 save()
         ledger(tid, "jira_start", ok_js, f"[{reason}] {js_msg}")
     except Exception as ex:
@@ -2531,6 +2585,45 @@ def merge_task_branch(repo, branch, message):
     return True, f"文档冲突已自动两边保留：{'、'.join(resolved)}\n{c_out}"
 
 
+def _git_err(out, n=400):
+    """去掉 git 的 hint 提示行再截断，免得真正的原因被挤掉"""
+    lines = [ln for ln in out.splitlines() if ln.strip() and not ln.startswith("hint:")]
+    return "\n".join(lines)[-n:]
+
+
+def push_base(repo, base):
+    """把基线分支推到远端。返回 (ok, 说明, 远端现在的提交)。
+    被拒时看远端是不是已经前进（有人推过，或任务分支已在远端通过合并请求合入），而不是解析报错文案（会随语言变）：
+    - 远端已经包含本地全部提交：没有东西要推，算成功；本地能快进就跟上，被没提交的改动挡住就只提醒；
+    - 两边都有新提交：把远端的合进本地再推；有冲突就回滚，停下来让人处理。绝不强推。"""
+    ref = f"refs/remotes/origin/{base}"
+    merged = ""
+    for _ in range(3):                       # 合并期间又有人推：再来一次
+        ok, out = git(["push", "origin", f"refs/heads/{base}:refs/heads/{base}"], repo, timeout=300)
+        if ok:
+            return True, merged, git(["rev-parse", f"refs/heads/{base}"], repo)[1]
+        f_ok, _ = git(["fetch", "--no-recurse-submodules", "origin", f"+refs/heads/{base}:{ref}"], repo, timeout=300)
+        n_ok, behind = git(["rev-list", "--count", f"refs/heads/{base}..{ref}"], repo)
+        if not f_ok or not n_ok or behind == "0":
+            return False, "推送失败：" + _git_err(out), ""       # 不是远端前进造成的（网络、权限、分支保护等）
+        with lock:
+            cur, op = cur_branch(repo), repo_op_in_progress(repo)
+            usable = cur == base and not op
+            if git(["merge-base", "--is-ancestor", f"refs/heads/{base}", ref], repo)[0]:
+                note = f"远端 {base} 已经包含这些提交，不用再推"
+                if not (usable and git(["merge", "--ff-only", ref], repo, timeout=300)[0]):
+                    note += f"；本地 {base} 落后远端 {behind} 个提交，没能自动快进（可能被没提交的改动挡住），请自己拉取一次"
+                return True, note, git(["rev-parse", ref], repo)[1]
+            why = f"推送失败：远端 {base} 多了 {behind} 个本地没有的提交，"
+            if not usable:
+                return False, why + (f"主仓库里有没做完的{op}" if op else f"主仓库当前在 {cur or '未知分支'}，不在 {base}") + "，没法自动合并，请处理后再点通过", ""
+            ok, out = merge_task_branch(repo, ref, f"合并远端 {base}")
+            if not ok:
+                return False, why + f"自动合并没成功（已回滚），请在本地合并远端 {base} 后再点通过：" + _git_err(out), ""
+            merged = f"推送前合并了远端 {base} 的 {behind} 个新提交"
+    return False, f"推送失败：远端 {base} 一直有新提交，请稍后再点通过", ""
+
+
 def apply(tid, actions, reply_text=None, jira_text=None, auto=False, via="panel"):
     """按顺序执行 merge → push → jira → reply；任一步失败即停止。
     auto=True：按预先授权执行，只做 L1 的动作；否则是本人批准，via 记从哪里批的（card / panel）"""
@@ -2556,6 +2649,7 @@ def apply(tid, actions, reply_text=None, jira_text=None, auto=False, via="panel"
         if "reply" in todo:
             grant("reply", via, ACTION_NAMES["reply"], t)
         save()
+    push_note = ""
     done = t.setdefault("applied", {})
     repo, base = t.get("repo"), t.get("base_branch")      # 纯诊断任务（环境类构建失败 / 资源预检）没有基线分支
     try:
@@ -2603,26 +2697,22 @@ def apply(tid, actions, reply_text=None, jira_text=None, auto=False, via="panel"
             elif a == "push":
                 if not done.get("merge"):
                     raise RuntimeError("还没合并，不能推送")
-                ok, out = git(["push", "origin", base], repo, timeout=300)
+                ok, out, full = push_base(repo, base)
                 if not ok:
-                    raise RuntimeError("推送失败：" + out[-400:])
-                _, sha = git(["rev-parse", "--short", "HEAD"], repo)
+                    raise RuntimeError(out)
+                _, sha = git(["rev-parse", "--short", full], repo)
                 t["pushed_sha"] = sha
-                ledger(tid, "push", True, f"{base} @ {sha}")
+                push_note = f"（{out}）" if out else ""
+                ledger(tid, "push", True, f"{base} @ {sha}{push_note}")
             elif a == "jira":
                 text = jira_text or final.get("jira_comment") or final.get("summary") or ""
                 if t.get("pushed_sha"):
                     text += f"\n\n分支 {base}，提交 {t['pushed_sha']}"
-                if not t.get("jira_comment_at"):
-                    if text.strip():
-                        jira_call("POST", f"/rest/api/2/issue/{t['ref']}/comment", {"body": text})
-                        with lock:
-                            t["jira_comment_at"] = now()
-                            save()
-                    c_note = "评论" if text.strip() else "跳过空评论"
-                else:
-                    c_note = "已评论（不重复发）"
+                # 先流转再评论：Jira 的钉钉通知带的是事件发生那一刻的状态，先评论的话「处理中」那条可能排在「已解决」后面，像是工单又被退回
                 res = jira_resolve_issue(t["ref"])
+                with lock:
+                    t["jira_resolved_at"] = now()      # 后面评论失败时，别把它当成在别处解决的单关掉
+                    save()
                 back = (t["meta"].get("reopen") or {}).get("assign_back")
                 assign_note = ""
                 if back and res.get("assignee_name") != back:        # 返工：工作流未自动转回时才补指派回打回的人
@@ -2633,7 +2723,16 @@ def apply(tid, actions, reply_text=None, jira_text=None, auto=False, via="panel"
                         ledger(tid, "jira_assign", False, f"指派回 {back} 失败：{ex}")
                 elif res.get("assignee_display"):
                     assign_note = f"（经办人：{res['assignee_display']}）"
-                ledger(tid, "jira", True, f"{c_note} + {res['detail']}{assign_note}")
+                if not t.get("jira_comment_at"):
+                    if text.strip():
+                        jira_call("POST", f"/rest/api/2/issue/{t['ref']}/comment", {"body": text})
+                        with lock:
+                            t["jira_comment_at"] = now()
+                            save()
+                    c_note = "评论" if text.strip() else "跳过空评论"
+                else:
+                    c_note = "已评论（不重复发）"
+                ledger(tid, "jira", True, f"{res['detail']}{assign_note} + {c_note}")
             elif a == "reply":
                 text = reply_text or final.get("reply_draft") or ""
                 if not text.strip():
@@ -2677,7 +2776,7 @@ def apply(tid, actions, reply_text=None, jira_text=None, auto=False, via="panel"
     elif auto:
         agent.notify("Claude - 已自动执行", t["title"][:40], did,
                      f"Claude 任务完成：{t.get('project') or ''}的任务已自动{did}")
-    return True, ("已执行：" + did) if did else "没有要执行的动作" + ("，任务已结束" if t["status"] == "done" else "")
+    return True, ("已执行：" + did + push_note) if did else "没有要执行的动作" + ("，任务已结束" if t["status"] == "done" else "")
 
 
 def _mark_req_handled(t):
@@ -2994,6 +3093,8 @@ def check_waiting(groups, builder):
                 S["waiting"].pop(k, None)
                 save()
             continue
+        if HOOKS.get("desk_covers") and HOOKS["desk_covers"]("req", [k] + [r["message_id"] for r in items]):
+            continue       # 我正在桌面端处理：不研判、不派活、不算过期；处理完会随需求一起移除，不跟踪了则恢复
         if (minutes_since(w["first_seen"]) or 0) > 48 * 60:
             with lock:
                 w["state"] = "expired"
@@ -3189,7 +3290,7 @@ def check_reassigned():
     for t in list(S["tasks"].values()):
         if t["source"] != "jira" or t["status"] not in ("awaiting", "queued", "running", "desktop", "review", "error"):
             continue
-        if (t.get("applied") or {}).get("jira"):      # 引擎自己流转的，后面的动作照常走完
+        if (t.get("applied") or {}).get("jira") or t.get("jira_resolved_at"):      # 引擎自己流转的，后面的动作照常走完
             continue
         if HOOKS["jira_assigned"](t["ref"]):
             t.pop("reassigned_to", None)      # 又回到我名下：之后再被改派要重新提醒

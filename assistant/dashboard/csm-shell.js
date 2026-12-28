@@ -48,6 +48,7 @@
     jira: { title: 'Jira 账号', desc: '连接 Jira 后可自动同步与跟进分配给你的个人工单。', btn: '去连接 Jira' },
     jenkins: { title: 'Jenkins 个人账号', desc: '当前为只读构建信息模式，如需查看完整日志或触发构建，请配置个人 API Token。', btn: '去授权 Jenkins' },
     claude: { title: 'Claude AI (claude CLI)', desc: '需要登录 Claude AI 才能启用 AI 任务分析与项目智能归类。', btn: '去授权 Claude AI' },
+    gm_prod: { title: 'GM 正式服 (gm-prod)', desc: '授权后可按项目查看与审核 GM 正式服的动态资源发布申请。', btn: '去授权 GM 正式服' },
     profile: { title: '工作画像', desc: 'AI 研判未开启：先授权 Claude 并确认你的工作画像，助手才会按你的职责自动把消息分给你。', btn: '去完成首次引导' }
   };
 
@@ -110,6 +111,8 @@
       .csm-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; }
       .csm-repo-line { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 6px 8px; border-radius: 6px; background: rgba(255,255,255,.03); margin-top: 6px; min-width: 0; }
       .csm-authz-list { display: flex; flex-direction: column; margin-top: 6px; }
+      .csm-input[type="time"] { color-scheme: dark; }
+      [data-theme="light"] .csm-input[type="time"] { color-scheme: light; }
       .csm-authz-line { display: grid; grid-template-columns: minmax(120px, 1.1fr) 160px minmax(0, 2fr); gap: 12px; align-items: center; padding: 8px 0; border-top: 1px solid var(--border, rgba(255,255,255,.08)); font-size: 12px; }
       .csm-authz-line:first-child { border-top: none; }
       .csm-authz-name { color: var(--ink, #eef2f6); }
@@ -388,6 +391,7 @@
     const cli = (hostSt && hostSt.cli) || (st && st.cli) || {};
     const dwsAuth = (st && st.dws_auth) || {};
     const jk = (st && st.jenkins) || { mode: 'readonly', reason: '未配置凭证' };
+    const gmProd = (st && st.gm_prod) || {};
     const claudeAuth = (hostSt && hostSt.claudeAuth) || { loggedIn: false };
     const claudeExpire = claudeAuth.loginExpiresAt ? String(claudeAuth.loginExpiresAt).slice(0, 10) : '';
     const jiraBase = (st && st.jira_base) || 'https://jira.dragonplus.vip';
@@ -461,6 +465,18 @@
           ${claudeAuth.loggedIn ? '<button class="csm-btn danger" id="csm-claude-logout">清除授权</button>' : ''}
         </div>
         <div class="csm-log" id="csm-claude-log" style="display:none;margin-top:8px"></div>
+      </div>
+      <div class="csm-card" id="csm-card-gm-prod">
+        <div class="csm-row">
+          <strong>5. GM 正式服（gm-prod，资源审核，可选）</strong>
+          <span class="csm-badge ${gmProd.auth_ok ? 'ok' : gmProd.needs_reauth ? 'warn' : ''}">${gmProd.auth_ok ? '已授权' : gmProd.needs_reauth ? '待重新授权' : '未授权'}</span>
+        </div>
+        <div class="csm-muted" style="margin-top:6px">通过独立 OAuth 2.0 (PKCE) 直连 <code>${esc(gmProd.mcp_url || 'https://gm-mcp.dragonplus.top/mcp')}</code>，凭证仅保存在本机（权限 0600）。仅 <code>super / dev / qa</code> 角色可使用动态资源发布审核。</div>
+        <div class="csm-row" style="margin-top:10px;justify-content:flex-start">
+          <button class="csm-btn primary" id="csm-gm-login">${gmProd.auth_ok ? '重新 SSO 授权' : 'SSO 登录授权 GM 正式服'}</button>
+          ${gmProd.auth_ok || gmProd.has_token ? '<button class="csm-btn danger" id="csm-gm-logout">退出授权</button>' : ''}
+        </div>
+        <div class="csm-muted" id="csm-gm-msg" style="margin-top:6px">${gmProd.last_error ? esc(gmProd.last_error) : ''}</div>
       </div>`;
 
     const logEl = bd.querySelector('#csm-dws-log');
@@ -627,6 +643,48 @@
       };
     }
 
+    const gmLoginBtn = bd.querySelector('#csm-gm-login');
+    if (gmLoginBtn) {
+      gmLoginBtn.onclick = async () => {
+        const msg = bd.querySelector('#csm-gm-msg');
+        gmLoginBtn.disabled = true;
+        if (msg) msg.textContent = '正在发起 SSO 授权…';
+        try {
+          const r = await api('/api/gm/oauth/start', { method: 'POST', body: {} });
+          if (r && r.auth_url) {
+            window.open(r.auth_url, '_blank', 'noopener');
+            if (msg) msg.innerHTML = `已在浏览器打开登录页；若未弹出请点 <a href="${esc(safeHttpUrl(r.auth_url))}" target="_blank" rel="noopener">这里授权 ↗</a>`;
+            const started = Date.now();
+            const timer = setInterval(async () => {
+              if (!bd.isConnected || Date.now() - started > 180000) { clearInterval(timer); return; }
+              try {
+                const gs = await api('/api/gm/status');
+                if (gs && gs.auth_ok) {
+                  clearInterval(timer);
+                  clearDwsLogSub();
+                  await renderSetup(bd);
+                }
+              } catch (_) {}
+            }, 2500);
+          }
+        } catch (e) {
+          if (msg) msg.textContent = `❌ ${e.message || '发起授权失败'}`;
+        } finally {
+          gmLoginBtn.disabled = false;
+        }
+      };
+    }
+    const gmLogoutBtn = bd.querySelector('#csm-gm-logout');
+    if (gmLogoutBtn) {
+      gmLogoutBtn.onclick = async () => {
+        if (!confirm('确定退出 GM 正式服授权？（将停止待审核提醒轮询）')) return;
+        gmLogoutBtn.disabled = true;
+        await api('/api/gm/oauth/logout', { method: 'POST', body: {} }).catch(() => {});
+        clearDwsLogSub();
+        await renderSetup(bd);
+      };
+    }
+
     const claudeLogEl = bd.querySelector('#csm-claude-log');
     const appendClaudeLog = txt => { claudeLogEl.style.display = 'block'; claudeLogEl.textContent += txt; claudeLogEl.scrollTop = claudeLogEl.scrollHeight; };
     if (bridge && bridge.onClaudeLoginOutput) claudeLogUnsub = bridge.onClaudeLoginOutput(d => appendClaudeLog(d.text || ''));
@@ -718,8 +776,52 @@
         </div>
         <div class="csm-muted" style="margin-top:8px">开启「开机自启动」后，登录系统时会自动启动 CSM 并在桌面显示小部件（Windows / Mac 通用）。</div>
         ${!widgetCfg ? '<div class="csm-muted" style="margin-top:6px">请在 CSM 桌面客户端中调整桌面小部件设置。</div>' : ''}
+      </div>
+      <div class="csm-card" id="csm-card-svc-autostart">
+        <div class="csm-row">
+          <strong>后台服务开机自启（无需打开 CSM）</strong>
+          <span class="csm-badge" id="csm-svc-auto-badge">检测中…</span>
+        </div>
+        <div class="csm-muted" style="margin-top:6px">登录系统后自动在后台运行钉钉助手服务（Windows / Mac 通用）：钉钉消息监听、智能会话（钉钉群对话）、自动任务照常工作，不用打开 CSM 窗口；之后打开 CSM 会直接复用这个后台。</div>
+        <div class="csm-row" style="margin-top:12px;justify-content:flex-start;gap:16px">
+          <label class="csm-muted"><input type="checkbox" id="csm-svc-autostart" disabled> 登录系统时自动启动后台服务</label>
+        </div>
+        <div class="csm-muted" id="csm-svc-auto-note" style="margin-top:8px">没打开 CSM 时：提醒改用系统通知（macOS 通知中心 / Windows 通知）；Jira / Jenkins 凭证只在 CSM 打开时安全注入，期间相关查询暂不可用。</div>
       </div>`;
     bd.querySelector('#csm-theme-toggle').onclick = () => { if (typeof toggleTheme === 'function') toggleTheme(); };
+    const svcCb = bd.querySelector('#csm-svc-autostart');
+    const svcBadge = bd.querySelector('#csm-svc-auto-badge');
+    const svcNote = bd.querySelector('#csm-svc-auto-note');
+    const paintSvc = st => {
+      if (!svcCb || !st) return;
+      if (st.supported === false) {
+        svcCb.checked = false;
+        svcCb.disabled = true;
+        svcBadge.textContent = '暂不支持';
+        svcBadge.className = 'csm-badge';
+        if (svcNote) svcNote.textContent = st.msg || '当前系统暂不支持（仅支持 macOS / Windows）';
+        return;
+      }
+      svcCb.disabled = false;
+      svcCb.checked = Boolean(st.enabled);
+      svcBadge.textContent = st.enabled ? (st.runner_pid ? '已开启 · 守护中' : '已开启') : '未开启';
+      svcBadge.className = `csm-badge${st.enabled ? ' ok' : ''}`;
+    };
+    api('/api/autostart').then(paintSvc).catch(() => { if (svcBadge) svcBadge.textContent = '读取失败'; });
+    if (svcCb) svcCb.onchange = async () => {
+      svcCb.disabled = true;
+      try {
+        const res = await api('/api/autostart', { method: 'POST', body: { enabled: svcCb.checked } });
+        paintSvc(res);
+        if (res && res.msg && svcNote) svcNote.textContent = res.msg;
+        if (res && res.ok === false) svcCb.checked = !svcCb.checked;
+      } catch (e) {
+        svcCb.checked = !svcCb.checked;
+        if (svcNote) svcNote.textContent = `操作失败：${(e && e.message) || e}`;
+      } finally {
+        svcCb.disabled = false;
+      }
+    };
     const wEn = bd.querySelector('#csm-widget-enabled');
     const wTop = bd.querySelector('#csm-widget-top');
     const wAuto = bd.querySelector('#csm-widget-autostart');
@@ -767,6 +869,10 @@
         <span>${esc(p)}</span>
       </label>`).join('');
     const log = (auto.auth_log || []).slice().reverse();
+    const st = auto.settings || {};
+    const today = auto.today;
+    const quietRows = [{ name: '工作日', mode: 'quiet_work', start: 'quiet_start', end: 'quiet_end' },
+      { name: '节假日', mode: 'quiet_rest', start: 'quiet_rest_start', end: 'quiet_rest_end' }];
     const opts = (names, keys, cur) => keys.map(k => `<option value="${esc(k)}" ${k === cur ? 'selected' : ''}>${esc(names[k])}</option>`).join('');
     const line = (name, select, kind, key) => `<div class="csm-authz-line"><div class="csm-authz-name">${esc(name)}</div>${select}<div class="csm-authz-eff" data-eff="${kind}:${esc(key)}"></div></div>`;
     const actLine = a => line(a.name, `<select class="csm-select csm-az-lv" data-act="${esc(a.key)}" aria-label="${esc(a.name)}">${opts(view.level_names, a.choices, a.level)}</select>`, 'act', a.key);
@@ -776,6 +882,23 @@
         <strong>授权人：${esc(view.owner)}（只有你本人）</strong>
         <div class="csm-muted" style="margin-top:4px">批准只能从两个地方给出：发到你钉钉单聊的卡片（只认你本人点击），和这台电脑上的面板。下面的设置所有项目共用。</div>
         ${view.paused ? '<div class="csm-auth-bar" style="margin:8px 0 0"><span>自主执行现在是暂停状态，恢复前不会接单，也不会开工。</span></div>' : ''}
+      </div>
+      <div class="csm-card">
+        <div class="csm-row"><strong>免打扰时段</strong><label class="csm-muted"><input type="checkbox" id="csm-qt-on" ${st.quiet_on ? 'checked' : ''}> 启用</label></div>
+        <div class="csm-muted" style="margin-top:4px">免打扰期间不往你的钉钉单聊发审批卡片（待审核、确认开工），结束后自动补发还没处理的。期间仍可在这台电脑的面板上审批，桌面通知、承诺提醒和日报不受影响。</div>
+        <div class="csm-authz-list" style="margin-top:6px">${quietRows.map(q => `<div class="csm-authz-line csm-qt-row" data-mode-key="${q.mode}" data-start-key="${q.start}" data-end-key="${q.end}" data-name="${q.name}">
+          <div class="csm-authz-name">${q.name}</div>
+          <select class="csm-select csm-qt-mode" aria-label="${q.name}免打扰方式">${opts({ window: '按时段', all: '全天免打扰', off: '不免打扰' }, ['window', 'all', 'off'], st[q.mode] || 'window')}</select>
+          <div class="csm-row" style="justify-content:flex-start">
+            <span class="csm-qt-times" style="display:inline-flex;align-items:center;gap:8px">
+              <input class="csm-input csm-qt-start" type="time" value="${esc(st[q.start] || '22:00')}" aria-label="${q.name}免打扰开始时间">
+              <span class="csm-muted">到</span>
+              <input class="csm-input csm-qt-end" type="time" value="${esc(st[q.end] || '09:00')}" aria-label="${q.name}免打扰结束时间">
+            </span>
+            <span class="csm-muted csm-qt-hint"></span>
+          </div>
+        </div>`).join('')}</div>
+        <div class="csm-muted" style="margin-top:6px">节假日指周末和法定假日，调休上班日算工作日；零点后按新一天的类型算。${today ? `今天 ${esc(today.label)}，按${today.work ? '工作日' : '节假日'}。${today.known ? '' : `还没有 ${esc(today.year)} 年的法定假日安排，目前只按周末判断。`}` : ''}</div>
       </div>
       ${gate(1, '接单与开工', '引擎可以自己接哪些活、哪些项目，接到后要不要等你点「确认开工」。你手动派的活不受这里限制，派活就等于同意开工。', `
         <div class="csm-authz-list">${view.cats.map(c => line(c.name, `<select class="csm-select csm-az-cat" data-cat="${esc(c.key)}" data-sw="${esc(c.switch)}" aria-label="${esc(c.name)}">${opts(view.mode_names, ['off', 'confirm', 'auto'], c.mode)}</select>`, 'cat', c.key)).join('')}</div>
@@ -800,8 +923,28 @@
         <span class="csm-muted" id="csm-az-msg" style="margin-right:auto">以任务执行那一刻的设置为准。</span>
         <button class="csm-btn primary" id="csm-az-save">保存任务授权</button>
       </div>`;
+    const qOn = bd.querySelector('#csm-qt-on');
+    const qRows = Array.from(bd.querySelectorAll('.csm-qt-row')).map(el => ({
+      ...el.dataset, mode: el.querySelector('.csm-qt-mode'), start: el.querySelector('.csm-qt-start'), end: el.querySelector('.csm-qt-end'),
+      times: el.querySelector('.csm-qt-times'), hint: el.querySelector('.csm-qt-hint')
+    }));
+    const rowError = r => !qOn.checked || r.mode.value !== 'window' ? '' : !r.start.value || !r.end.value ? '请填写开始和结束时间'
+      : r.start.value === r.end.value ? '开始和结束时间不能相同' : '';
+    const quietError = () => { const r = qRows.find(rowError); return r ? `${r.name}免打扰：${rowError(r)}` : ''; };
+    const paintQuiet = () => qRows.forEach(r => {
+      r.mode.disabled = r.start.disabled = r.end.disabled = !qOn.checked;
+      r.times.style.display = r.mode.value === 'window' ? 'inline-flex' : 'none';
+      r.hint.textContent = rowError(r) || (r.mode.value === 'all' ? '当天不发，等到非免打扰时间再补发' : r.mode.value === 'off' ? '随时发送'
+        : r.start.value > r.end.value ? `当天 ${r.end.value} 前和 ${r.start.value} 后` : '');
+    });
+    paintQuiet();
     const collect = () => {
-      const patch = { levels: {}, start_confirm: {} };
+      const patch = { levels: {}, start_confirm: {}, quiet_on: qOn.checked };
+      qRows.forEach(r => {
+        patch[r.modeKey] = r.mode.value;
+        if (r.start.value) patch[r.startKey] = r.start.value;
+        if (r.end.value) patch[r.endKey] = r.end.value;
+      });
       if (allProjs.length) patch.projects = Array.from(bd.querySelectorAll('.csm-st-proj:checked')).map(el => el.value);
       bd.querySelectorAll('.csm-az-cat').forEach(el => {
         patch[el.dataset.sw] = el.value !== 'off';
@@ -833,11 +976,13 @@
       } catch (err) { if (mine === seq) msg.textContent = `有改动还没保存（实际效果没算出来：${err.message}）`; }
     };
     bd.querySelectorAll('.csm-az-cat,.csm-az-lv,.csm-st-proj').forEach(el => { el.onchange = preview; });
+    [qOn, ...qRows.flatMap(r => [r.mode, r.start, r.end])].forEach(el => { el.onchange = () => { paintQuiet(); msg.textContent = '有改动还没保存。'; }; });
     const setAll = on => { bd.querySelectorAll('.csm-st-proj').forEach(el => { el.checked = on; }); preview(); };
     bd.querySelector('#csm-az-all').onclick = () => setAll(true);
     bd.querySelector('#csm-az-none').onclick = () => setAll(false);
     bd.querySelector('#csm-az-save').onclick = async () => {
       const btn = bd.querySelector('#csm-az-save');
+      if (quietError()) { msg.textContent = `❌ ${quietError()}`; return; }
       btn.disabled = true;
       seq++;
       msg.textContent = '正在保存…';
@@ -1691,7 +1836,6 @@
           <div class="csm-shell-hd">
             <h3>周报总结</h3>
             <div style="display:flex;gap:8px;align-items:center">
-              <button class="csm-btn" id="csm-weekly-reload">↻ 刷新</button>
               <button class="csm-btn" id="csm-weekly-close">✕ 关闭</button>
             </div>
           </div>
@@ -1701,10 +1845,6 @@
       const close = () => ov.classList.add('hidden');
       ov.querySelector('#csm-weekly-close').onclick = close;
       ov.onclick = e => { if (e.target === ov) close(); };
-      ov.querySelector('#csm-weekly-reload').onclick = () => {
-        const fr = ov.querySelector('#csm-weekly-frame');
-        if (fr) fr.src = `/weekly?t=${Date.now()}`;
-      };
       document.addEventListener('keydown', e => {
         if (e.key === 'Escape' && !ov.classList.contains('hidden')) close();
       });

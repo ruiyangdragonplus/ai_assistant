@@ -1,4 +1,5 @@
 """核心流程（追加消息、等待队列、审批卡片、启动恢复、成本与时间、待审竞态）的回归测试"""
+import contextlib
 import json
 import os
 import subprocess
@@ -245,6 +246,95 @@ class TestCardSendRetry(CardBase):
             self.ok = True
             cardapprove.sync_once()
         self.assertTrue(t["start_card"]["biz"])
+
+
+class TestQuietHours(CardBase):
+    def at(self, hm, day="2026-12-25", **st):
+        """把当前时间固定在 hm，并套上免打扰设置（默认 22:00 到次日 09:00）"""
+        st = {"card_approve": True, "quiet_on": True, "quiet_start": "22:00", "quiet_end": "09:00", **st}
+        real, stack = autorun.in_quiet, contextlib.ExitStack()
+        when = datetime.strptime(day + " " + hm, "%Y-%m-%d %H:%M")
+        for p in (mock.patch.dict(autorun.S["settings"], st), mock.patch.object(autorun, "watch_worktree"),
+                  mock.patch.object(autorun, "in_quiet", side_effect=lambda: real(when))):
+            stack.enter_context(p)
+        return stack
+
+    def test_window(self):
+        def q(hm, **kw):
+            with self.at(hm, **kw):
+                return autorun.in_quiet()
+        self.assertEqual([q(h) for h in ("21:59", "22:00", "00:00", "08:59", "09:00")], [False, True, True, True, False])
+        noon = {"quiet_start": "12:00", "quiet_end": "14:00"}
+        self.assertEqual([q(h, **noon) for h in ("11:59", "12:00", "13:59", "14:00")], [False, True, True, False])
+        self.assertFalse(q("23:00", quiet_on=False))
+        self.assertFalse(q("22:00", quiet_end="22:00"))
+
+    def test_review_card_waits_until_window_ends(self):
+        t = self.task("q1")
+        with self.at("23:00"):
+            cardapprove.sync_once()
+        self.assertEqual(self.sent, [])
+        with self.at("09:00"):
+            cardapprove.sync_once()
+            cardapprove.sync_once()
+        self.assertEqual(len(self.sent), 1)
+        self.assertTrue(t["card"]["biz"])
+
+    def test_start_card_waits_until_window_ends(self):
+        for on in (True, False):         # 开工确认卡片不受 card_approve 控制，补发也一样
+            t = self.task("q2", status="awaiting", created="12-22 10:00:00")
+            self.sent.clear()
+            with self.at("23:00", card_approve=on):
+                cardapprove.send_start_card(t)
+                cardapprove.sync_once()
+            self.assertEqual(self.sent, [])
+            with self.at("09:00", card_approve=on):
+                cardapprove.sync_once()
+                cardapprove.sync_once()
+            self.assertEqual(len(self.sent), 1)
+            self.assertTrue(t["start_card"]["biz"])
+
+    def test_handled_on_panel_is_not_sent_afterwards(self):
+        t = self.task("q3", status="awaiting", created="12-22 10:00:00")
+        with self.at("23:00"):
+            cardapprove.send_start_card(t)
+        t["status"] = "queued"
+        with self.at("09:00"):
+            cardapprove.sync_once()
+        self.assertEqual(self.sent, [])
+
+    def test_workday_and_holiday_use_their_own_settings(self):
+        def q(day, hm, **kw):
+            with self.at(hm, day=day, **{"quiet_rest": "all", **kw}):
+                return autorun.in_quiet()
+        self.assertFalse(q("2026-12-25", "12:00"))       # 周五
+        self.assertTrue(q("2026-12-26", "12:00"))        # 周六
+        self.assertTrue(q("2026-12-27", "23:59"))        # 周日深夜接周一凌晨，中间不能漏出来
+        self.assertTrue(q("2026-12-28", "00:00"))
+        self.assertFalse(q("2026-12-28", "09:00"))
+        self.assertTrue(q("2027-01-01", "12:00"))        # 元旦（周五）
+        self.assertFalse(q("2027-01-31", "12:00"))       # 周日，春节调休上班
+        self.assertFalse(q("2026-12-26", "23:00", quiet_rest="off"))
+        self.assertTrue(q("2026-12-25", "12:00", quiet_work="all"))
+        own = {"quiet_rest": "window", "quiet_rest_start": "20:00", "quiet_rest_end": "11:00"}
+        self.assertEqual([q("2026-12-26", h, **own) for h in ("10:59", "11:00", "20:00")], [True, False, True])
+        self.assertFalse(q("2026-12-25", "20:00", **own))
+
+    def test_holiday_table(self):
+        """放假区间和调休日对得上：调休只会是周末，且不与放假重叠"""
+        wd = autorun.workday
+        self.assertEqual(set(wd.OFF), set(wd.WORK))
+        self.assertTrue(all(d.weekday() >= 5 for d in wd._WORK))
+        self.assertFalse(wd._WORK & wd._OFF)
+        self.assertEqual([sum(d.year == y for d in wd._OFF) for y in (2026, 2027)], [33, 29])
+
+    def test_settings_reject_bad_time(self):
+        with mock.patch.dict(autorun.S["settings"]):
+            autorun.update_settings({"quiet_on": True, "quiet_start": "23:30", "quiet_end": "25:00", "quiet_work": "x",
+                                     "quiet_rest": "all"})
+            self.assertEqual((autorun.S["settings"]["quiet_work"], autorun.S["settings"]["quiet_rest"]), ("window", "all"))
+            st = autorun.S["settings"]
+            self.assertEqual((st["quiet_on"], st["quiet_start"], st["quiet_end"]), (True, "23:30", "09:00"))
 
 
 class TestRestartRecovery(unittest.TestCase):

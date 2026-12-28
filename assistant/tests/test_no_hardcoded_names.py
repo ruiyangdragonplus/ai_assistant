@@ -70,8 +70,17 @@ def matcher(terms):
     return re.compile(r"(?<![A-Za-z0-9_])(?:" + body + r")(?![A-Za-z0-9_])", re.I)
 
 
+def _in_style_name(text, m):
+    """全小写、前面紧挨着连字符的，是样式名这类连写标识里的一段（如 .x-item-dp1），不是在说哪个项目"""
+    return m.start() > 0 and text[m.start() - 1] == "-" and m.group(0).islower()
+
+
+def find(text, rx):
+    return sorted({m.group(0) for m in rx.finditer(text) if not _in_style_name(text, m)})
+
+
 def hits(path, rx):
-    return sorted({m.group(0) for m in rx.finditer(_read(path))})
+    return find(_read(path), rx)
 
 
 class TestMatcher(unittest.TestCase):
@@ -91,6 +100,12 @@ class TestMatcher(unittest.TestCase):
         self.assertIsNone(self.rx.search("xdp1"))
         self.assertIsNone(self.rx.search("my_demo_value"))
         self.assertIsNone(self.rx.search("DEMOS"))
+
+    def test_lowercase_piece_of_a_hyphenated_name_is_not_a_hit(self):
+        self.assertEqual(find(".x-item-dp1 { color:red } .x-dp1-sep {}", self.rx), [])
+        self.assertEqual(find('names = ["dp1"]', self.rx), ["dp1"])           # 单独出现的照样算
+        self.assertEqual(find("x-DemoProj", self.rx), ["DemoProj"])           # 带大写的照样算
+        self.assertEqual(find("见 DEMO-123", self.rx), ["DEMO"])              # 工单键后面的连字符不影响
 
 
 class TestNoHardcodedNames(unittest.TestCase):

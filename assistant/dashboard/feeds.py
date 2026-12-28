@@ -375,7 +375,7 @@ def _platform_builds(jobs):
     DLL / 资源任务只在失败时列出"""
     out, now = [], datetime.now()
     row = lambda plat, var, j: {"platform": plat, "variant": var, "status": j.get("status") or "unknown", "number": j.get("number") or "",
-                                "time": j.get("time") or "", "job": j.get("job") or "", "url": j.get("url") or "", "stale": bool(j.get("stale_running"))}
+                                "time": j.get("time") or "", "job": j.get("job") or "", "path": j.get("path") or "", "url": j.get("url") or "", "stale": bool(j.get("stale_running"))}
     kinds = [(job_kind(j.get("job")), j) for j in sorted(jobs or [], key=lambda j: j.get("time") or "", reverse=True)]
     recent = lambda j: (j.get("time") or "") >= (now - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
     for p in PLATFORMS:
@@ -390,6 +390,24 @@ def _platform_builds(jobs):
     return out or [row("", j.get("job") or "", j) for j in aux[:1]]
 
 
+def _sibling(j, rename):
+    """同一文件夹下的另一个 Jenkins 任务（没有它的通知时，按命名规律推出来）"""
+    path = (j.get("path") or "").split("/")
+    name = rename(path[-1])
+    return {"job": name, "path": "/".join(path[:-1] + [name])} if name else None
+
+
+def _release_job(jobs, plat):
+    """某平台的 Release 出包任务：上传机器人的消息不说传的是哪个包，它传的都是这个任务的产物"""
+    mine = [(job_kind(j.get("job")), j) for j in jobs or [] if j.get("path")]
+    mine = [(var, j) for (p, kind, var), j in mine if plat and p == plat and kind == "build"]
+    j = next((j for var, j in mine if var.lower() == "release"), None)
+    if j:
+        return _sibling(j, lambda n: n)
+    j = next((j for var, j in mine if var.lower() == "debug"), None)
+    return _sibling(j, lambda n: n[:-5] + ("RELEASE" if n.endswith("DEBUG") else "Release")) if j else None
+
+
 def _platform_uploads(jobs, uploads):
     """每个平台最近一次商店上传：优先用上传机器人的消息（带撞号等原因），没有对应消息时用 Jenkins 的 Upload 任务结果"""
     out = []
@@ -400,10 +418,12 @@ def _platform_uploads(jobs, uploads):
         # 两边说的是同一次上传时以机器人消息为准（有失败原因）；任务明显更晚，或之后又传失败了，才用任务结果
         if j and jt and (not ut or jt - ut > timedelta(hours=2) or (jt > ut and j.get("status") == "failure" and u["status"] == "uploaded")):
             out.append({"platform": p, "status": {"success": "uploaded", "failure": "failed"}.get(j.get("status"), j.get("status") or "unknown"),
-                        "time": j["time"], "collision": False, "summary": f'{j.get("job")} #{j.get("number") or ""}', "from_job": True})
+                        "time": j["time"], "collision": False, "summary": f'{j.get("job")} #{j.get("number") or ""}', "from_job": True,
+                        "release_job": _sibling(j, lambda n: re.sub(r"[_\-]upload(?=$|[_\-])", "", n, flags=re.I))})
         elif u:
             out.append({"platform": p, "status": u["status"], "time": u["time"], "collision": bool(u["collision"]),
-                        "summary": u.get("suggest") or u.get("summary") or "", "from_job": False})
+                        "summary": u.get("suggest") or u.get("summary") or "", "from_job": False,
+                        "release_job": _release_job(jobs, p)})
     return out
 
 
@@ -414,8 +434,9 @@ def parse_time(s):
         return None
 
 
-def build_pipeline_summary(build_groups, uploads, allowed_projects=None):
-    """按项目汇总「构建 → 上传 → 可提审」，构建和上传都分平台给出结果。"""
+def build_pipeline_summary(build_groups, uploads, allowed_projects=None, versions=None, stores=None):
+    """按项目汇总「构建 → 上传 → 可提审」，构建和上传都分平台给出结果。versions：buildver 模块，给出每个包的版本号；
+    stores：storever 模块，给出商店线上版本"""
     allowed = set(allowed_projects) if allowed_projects is not None else None
     ok = lambda p: p and (allowed is None or p in allowed)
     jobs, ups = {}, {}
@@ -429,7 +450,16 @@ def build_pipeline_summary(build_groups, uploads, allowed_projects=None):
     out = []
     for p in dict.fromkeys([*jobs, *ups]):
         builds, upl = _platform_builds(jobs.get(p)), _platform_uploads(jobs.get(p), ups.get(p, []))
-        out.append({"project": p, "builds": builds, "uploads": upl,
+        for b in builds:
+            b["version"] = versions.of_build(p, b["platform"], b) if versions else None
+        for u in upl:
+            rel = u.pop("release_job", None)
+            u["version"] = versions.of_upload(p, u["platform"], rel, u["time"]) if versions else None
+        online = stores.of_project(p) if stores else []
+        for o in online:
+            if versions and o.get("version"):
+                o["code"] = versions.code_of_live(p, o["platform"], o["version"], o.get("date") or "")
+        out.append({"project": p, "builds": builds, "uploads": upl, "online": online,
                     "ready": [u["platform"] for u in upl if u["platform"] and u["status"] == "uploaded" and not u["from_job"]],
                     "time": max([x["time"] for x in builds + upl], default="")})
 

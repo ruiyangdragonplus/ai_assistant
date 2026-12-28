@@ -187,7 +187,7 @@
          <button class="fav-icon-btn danger" data-op="ask" data-id="${i.id}" title="${i.status === "pending" ? "不要这条" : "移除"}">${ICONS.trash}</button>`;
 
     const pendingBar = i.status === "pending" && !isAsking
-      ? `<div class="fav-pending-acts"><button class="btn sm ok" data-op="accept" data-id="${i.id}">${ICONS.check}收藏</button><button class="btn sm ghost" data-op="ask" data-id="${i.id}">不要</button></div>`
+      ? `<div class="fav-pending-acts"><button class="btn sm subtle-danger" data-op="ask" data-id="${i.id}">不要</button><button class="btn sm primary" data-op="accept" data-id="${i.id}">${ICONS.check}收藏</button></div>`
       : "";
 
     return `<article class="${cardCls}">
@@ -219,24 +219,24 @@
     const overdue = i.due && i.due < today();
     const isAsking = asking === i.id;
     const more = i.status === "pending"
-      ? [
-          `<button class="btn sm ok" onclick="favListOp('accept','${esc(i.id)}')">收藏</button>`,
-          `<button class="btn sm" onclick="favListOp('ask','${esc(i.id)}')">不要</button>`,
-        ]
+      ? [`<button class="btn sm subtle-danger" onclick="favListOp('ask','${esc(i.id)}')">不要</button>`]
       : i.status === "archived"
       ? [
           `<button class="btn sm" onclick="favListOp('restore','${esc(i.id)}')">恢复</button>`,
-          `<button class="btn sm" onclick="favListOp('ask','${esc(i.id)}')">移除</button>`,
+          `<button class="btn sm subtle-danger" onclick="favListOp('ask','${esc(i.id)}')">移除</button>`,
         ]
       : [
           `<button class="btn sm" onclick="favListOp('archive','${esc(i.id)}')">归档</button>`,
-          `<button class="btn sm" onclick="favListOp('ask','${esc(i.id)}')">移除</button>`,
+          `<button class="btn sm subtle-danger" onclick="favListOp('ask','${esc(i.id)}')">移除</button>`,
         ];
+    const main = i.status === "pending"
+      ? `<button class="btn sm primary" onclick="favListOp('accept','${esc(i.id)}')">收藏</button>`
+      : "";
     const acts = isAsking ? askBarHtml(i.id)
-      : `<button class="btn sm" data-op="detail" data-id="${i.id}">详情</button>${moreHtml("fav:" + i.id, i.title, more)}`;
+      : `${main}${moreIf("fav:" + i.id, i.title, more)}`;
 
     return `<div class="fav-list-row is-${cls} ${i.status === "pending" ? "is-pending" : ""} ${isAsking ? "is-asking" : ""}">
-      <div class="row-main open-detail" data-op="detail" data-id="${i.id}">
+      <div class="row-main open-detail" role="button" tabindex="0" title="点击或按 Enter 查看详情" data-op="detail" data-id="${i.id}" onkeydown="openOnEnter(event)">
         <div class="row-title">
           <span class="fav-type-chip ${cls}">${ICONS[cls] || ICONS.message}${name}</span>
           <span>${esc(i.title)}</span>
@@ -273,14 +273,12 @@
 
   function rejRowHtml(r) {
     return `<div class="fav-list-row is-rejected">
-      <div class="row-main ${r.can ? "open-detail" : ""}" ${r.can ? `data-op="detail" data-id="${r.id}"` : ""}>
+      <div class="row-main ${r.can ? "open-detail" : ""}" ${r.can ? `role="button" tabindex="0" title="点击或按 Enter 查看详情" data-op="detail" data-id="${r.id}" onkeydown="openOnEnter(event)"` : ""}>
         <div class="row-title"><span class="fav-type-chip">未收藏</span><span>${esc(r.title)}</span></div>
         <div class="row-desc">${esc(r.why)}</div>
         <div class="row-meta"><span>${esc(r.sender || "")}${r.chat ? ` · ${esc(r.chat)}` : ""}</span><span class="mono">${shortTime(r.when)}</span></div>
       </div>
-      <div class="row-acts">${r.can ? `<button class="btn sm" data-op="detail" data-id="${r.id}">详情</button>${moreHtml("fav-rej:" + r.id, r.title, [
-        `<button class="btn sm" onclick="favListOp('restore','${esc(r.id)}')">还是要收藏</button>`,
-      ])}` : ""}</div>
+      <div class="row-acts">${r.can ? `<button class="btn sm" onclick="favListOp('restore','${esc(r.id)}')">还是要收藏</button>` : ""}</div>
     </div>`;
   }
 
@@ -422,22 +420,24 @@
     const dropped = i.status === "removed" || i.status === "rejected";      // 没收藏的只能看和捞回，不能编辑
     const pending = i.status === "pending";
     const canMark = !dropped && bridge() && i.links.length && !i.bookmarked;
-    const foot = `${src.conversation_id ? `<button class="btn" id="favGo">在钉钉中查看</button><button class="btn" id="favCopy" title="钉钉里定位不到时，用这段文字搜索">复制原文片段</button>` : ""}
-      ${canMark ? `<button class="btn" id="favMark" title="加到 CSM 的收藏文档">转入收藏文档</button>` : ""}
-      ${dropped ? `<button class="btn primary" id="favTake">还是要收藏</button>`
-        : `<button class="btn" id="favRemind">提醒我</button><button class="btn ${pending ? "" : "primary"}" id="favSave">保存</button>${pending ? `<button class="btn primary" id="favTake">收藏</button>` : ""}`}`;
+    const item = (op, label, tip) => `<button class="btn" title="${tip}" onclick="favDetailOp('${op}')">${label}</button>`;
+    const foot = detailFoot(src.conversation_id ? `<button class="btn" id="favGo" title="在钉钉中定位到这条消息">在钉钉中定位</button>` : "", [
+      canMark && item("mark", "转入收藏文档", "加到 CSM 的收藏文档"),
+      !dropped && item("remind", "提醒我", "到时间提醒我看这条"),
+      src.conversation_id && item("copy", "复制原文片段", "钉钉里定位不到时，用这段文字搜索")],
+      dropped ? `<button class="btn primary" id="favTake">还是要收藏</button>`
+        : `<button class="btn ${pending ? "" : "primary"}" id="favSave">保存</button>${pending ? `<button class="btn primary" id="favTake">收藏</button>` : ""}`);
     replaceModal("收藏详情", body, foot, "wide");
     if (dropped) ["#favT", "#favS", "#favP", "#favD"].forEach(sel => { $(sel).disabled = true; });
     const form = () => ({ title: $("#favT").value, summary: $("#favS").value, project: $("#favP").value, due: $("#favD").value });
     const before = JSON.stringify(form());
     const on = (sel, fn) => { const el = $(sel); if (el) el.onclick = fn; };
     on("#favGo", () => act({ op: "open", id }));
-    on("#favCopy", async () => {
+    const copy = async () => {
       const text = (i.evidence || i.snapshot).split("\n")[0].slice(0, 40);
       try { await navigator.clipboard.writeText(text); toast("已复制，可在钉钉里搜索"); } catch (_) { toast("复制失败，请手动选中：" + text); }
-    });
-    on("#favMark", () => mark(i));
-    on("#favRemind", () => remind(i));
+    };
+    window.favDetailOp = op => ({ copy, mark: () => mark(i), remind: () => remind(i) })[op]();
     on("#favSave", async () => {
       if (await act({ op: "edit", id, ...form() })) closeModal();
     });
@@ -460,13 +460,11 @@
   }
 
   async function mark(i) {
-    const btn = $("#favMark");
-    btn.disabled = true;
     const r = await bridge().addBookmark({ project: i.project, description: i.summary, links: i.links.map(l => ({ title: l.title || i.title, url: l.url })) })
       .catch(e => ({ ok: false, error: e.message }));
-    if (!r.ok) { btn.disabled = false; return toast("转入失败：" + (r.error || "未知错误")); }
+    if (!r.ok) return toast("转入失败：" + (r.error || "未知错误"));
     await act({ op: "bookmarked", id: i.id }, true);
-    btn.textContent = "已转入";
+    i.bookmarked = true;
     toast(r.added ? `已转入 CSM 收藏文档（${r.scope}）` : "CSM 收藏文档里已经有了");
   }
 

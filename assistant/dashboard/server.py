@@ -11,9 +11,11 @@
 只依赖 Python 3 标准库。
 """
 import glob
+import html as _html
 import json
 import os
 import re
+import hmac
 import subprocess
 import threading
 import time
@@ -38,6 +40,8 @@ import deskwork
 import promises
 import reopen
 import feeds
+import buildver
+import storever
 import media
 import releasecheck
 import health
@@ -53,6 +57,10 @@ import attribution
 import extend
 import worktime
 import favorites
+import gm_mcp
+import gm_review
+import gateway_bridge
+import autostart
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -412,6 +420,8 @@ def collect_messages():
             mid = e.get("message_id")
             if refine.is_jira_notification(e) and mid not in overrides:
                 continue  # Jira 通知已在「我的 Jira」展示，避免在「钉钉新需求」重复出现
+            if refine.is_gateway_bot(e) and not overrides.get(mid):
+                continue  # 网关机器人的播报不是需求；以前误判进来的也不再显示
             v = verdicts.get(mid)
             if when[:10] < since and not v:
                 continue
@@ -765,6 +775,47 @@ def resolve_jira(key):
     return True, f"{key} 当前已是「{res['to_status']}」" if res.get("already") else f"{key} 已流转为「{res['to_status']}」"
 
 
+JIRA_IN_TEXT_RE = re.compile(r"(?<![A-Za-z0-9])[A-Z][A-Z0-9]*-\d+(?!\d)")
+
+
+def jira_done_at(key):
+    """工单现在是完成状态时，返回最近一次流转到完成状态的本地时间，否则空串。
+    不看 resolutiondate：我们的工作流流转「已解决」后它是空的。"""
+    issue = autorun.jira_call("GET", f"/rest/api/2/issue/{key}?fields=status&expand=changelog")
+    if autorun._jira_status_name(issue).strip().lower() not in autorun.JIRA_DONE_STATUSES:
+        return ""
+    return max((reopen.jtime(h["created"]) for h in (issue.get("changelog") or {}).get("histories") or []
+                for it in h.get("items") or []
+                if it.get("field") == "status" and (it.get("toString") or "").strip().lower() in autorun.JIRA_DONE_STATUSES),
+               default="")
+
+
+def settle_jira_reqs():
+    """钉钉里「去做某张 Jira 单」的需求，单子解决后跟着收进「已处理」。只收有把握的：
+    标题只指向一张单、处理方式是要开发、解决之后没人再说话、没有进行中的自主任务。"""
+    with lock:
+        rows = [r for r in data.get("requirements") or [] if r.get("show") and not r.get("handled")]
+    groups = {}
+    for r in rows:
+        groups.setdefault(r.get("req_root") or r["message_id"], []).append(r)
+    busy = {t.get("ref") for t in list(autorun.S["tasks"].values()) if t.get("status") in autorun.ACTIVE}
+    for root, items in groups.items():
+        ids = [r["message_id"] for r in items]
+        ai = next((r for r in items if r["message_id"] == root), items[0]).get("ai") or {}
+        titles = f'{ai.get("title") or ""} {(ai.get("merged") or {}).get("title") or ""}'
+        keys = set(JIRA_IN_TEXT_RE.findall(titles))
+        if len(keys) != 1 or items[0].get("handle") != "dev" or busy & {root, *ids}:
+            continue
+        key = keys.pop()
+        try:
+            done_at = jira_done_at(key)
+        except Exception:
+            continue          # 单子不存在或 Jira 一时不通：留着，下一轮再看
+        if done_at and done_at > max(r.get("when") or "" for r in items):
+            mark_req_handled(ids)
+            autorun.ledger("-", "req_jira_done", True, f"{key} 已解决，对应的钉钉需求收进「已处理」")
+
+
 JIRA_NOTICE_TICK = 10
 _jira_notice = {"offset": None}
 _jira_wake = threading.Event()   # 项目的 Jira Key / 别名改了：马上重新查询并归属，不等 5 分钟轮询
@@ -796,6 +847,10 @@ def jira_loop():
                               "fresh_active": fresh_active, "fresh_active_total": len(fresh_active)})
         except Exception as ex:
             set_part("jira", data.get("jira", {}), f"{ex}")
+        try:
+            settle_jira_reqs()
+        except Exception as ex:
+            autorun.ledger("-", "req_jira_done", False, f"按 Jira 状态收需求失败：{ex!r}")
         # 常规 5 分钟轮询；期间钉钉收到 Jira 工作通知（新建/流转/指派）就提前刷新，
         # 否则这类通知已被「钉钉新需求」过滤，面板会空窗最多 5 分钟
         deadline = time.time() + 300
@@ -1101,6 +1156,13 @@ def widget_settings():
     return w
 
 
+def _listen_port() -> int:
+    try:
+        return int(os.environ.get("CSM_ASSISTANT_PORT") or CFG.get("port") or 8787)
+    except (TypeError, ValueError):
+        return 8787
+
+
 def set_widget_autostart(on):
     """桌面悬浮窗已由 Electron 宿主统一替代，这里仅保留空实现以兼容旧配置请求。"""
     return None
@@ -1143,7 +1205,54 @@ class Handler(BaseHTTPRequestHandler):
                 "ignored_paths": load_ignored_paths(),
             }
 
+    def _gm_redirect_uri(self):
+        try:
+            port = self.server.server_address[1]
+        except Exception:
+            port = int(os.environ.get("CSM_ASSISTANT_PORT") or CFG.get("port") or 8787)
+        return f"http://127.0.0.1:{port}/api/gm/oauth/callback"
+
+    def _gm_error(self, ex):
+        if isinstance(ex, gm_mcp.GmAuthError):
+            return self.send(401, json.dumps({"ok": False, "code": "auth_required", "msg": str(ex), "error": str(ex)}, ensure_ascii=False))
+        if isinstance(ex, ValueError):
+            return self.send(400, json.dumps({"ok": False, "code": "invalid_param", "msg": str(ex), "error": str(ex)}, ensure_ascii=False))
+        return self.send(502, json.dumps({"ok": False, "code": getattr(ex, "code", "gm_error"), "msg": str(ex), "error": str(ex)}, ensure_ascii=False))
+
+    def _gm_callback_html(self, ok, message):
+        color = "#10b981" if ok else "#f87171"
+        title = "GM 正式服授权成功" if ok else "GM 正式服授权失败"
+        body_msg = _html.escape(str(message or ""))
+        auto_close = "<script>setTimeout(()=>window.close(),1800)</script>" if ok else ""
+        return (
+            "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
+            f"<title>{title}</title>"
+            "<style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#0b1017;color:#e5e7eb;"
+            "display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px;}"
+            ".card{background:#121a24;border:1px solid rgba(255,255,255,.12);border-radius:12px;padding:24px 28px;max-width:460px;}"
+            f"h1{{margin:0 0 10px;font-size:18px;color:{color};}}p{{margin:0;color:#cbd5e1;font-size:13px;line-height:1.6;}}</style>"
+            f"</head><body><div class='card'><h1>{title}</h1><p>{body_msg}</p>"
+            f"<p style='margin-top:12px;color:#94a3b8'>可以关闭此页面，返回 CSM「资源审核」。</p></div>{auto_close}</body></html>"
+        )
+
     def do_GET(self):
+        parsed_req = urllib.parse.urlparse(self.path)
+        path_only = parsed_req.path
+        if path_only == "/api/gm/oauth/callback":
+            if not _host_ok(self):
+                return
+            qs = urllib.parse.parse_qs(parsed_req.query)
+            err = (qs.get("error_description") or qs.get("error") or [""])[0].strip()
+            if err:
+                return self.send(400, self._gm_callback_html(False, f"SSO 返回错误：{err}"), "text/html; charset=utf-8")
+            code = (qs.get("code") or [""])[0].strip()
+            state = (qs.get("state") or [""])[0].strip()
+            try:
+                gm_mcp.finish_oauth(code, state)
+                gm_review.trigger_refresh(force_apps=True)
+                return self.send(200, self._gm_callback_html(True, "已完成 GM 正式服（gm-prod）授权，正在同步你的项目和待审核资源。"), "text/html; charset=utf-8")
+            except Exception as ex:
+                return self.send(400, self._gm_callback_html(False, str(ex)), "text/html; charset=utf-8")
         if not self._origin_ok():
             return
         path_only = urllib.parse.urlparse(self.path).path
@@ -1163,6 +1272,7 @@ class Handler(BaseHTTPRequestHandler):
                 "jira_configured": bool(jira_token()),
                 "jira_base": CFG.get("jira_base") or "",
                 "jenkins": jenkins.probe_permissions(),
+                "gm_prod": gm_mcp.auth_status(),
                 "data_dir": DATA_DIR,
             }, ensure_ascii=False))
         if path_only == "/api/promise/detail":
@@ -1183,6 +1293,110 @@ class Handler(BaseHTTPRequestHandler):
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             res = worktime.detail((qs.get("id") or [""])[0])
             return self.send(200 if res else 404, json.dumps(res or {"msg": "找不到这张表单"}, ensure_ascii=False))
+        if path_only == "/gm-review.js":
+            with open(os.path.join(HERE, "gm-review.js"), "rb") as f:
+                return self.send(200, f.read(), "application/javascript; charset=utf-8")
+        if path_only == "/gateway.js":
+            with open(os.path.join(HERE, "gateway.js"), "rb") as f:
+                return self.send(200, f.read(), "application/javascript; charset=utf-8")
+        if path_only == "/api/autostart":
+            return self.send(200, json.dumps(autostart.status(DATA_DIR, _listen_port()), ensure_ascii=False))
+        if path_only == "/api/gateway/status":
+            return self.send(200, json.dumps(gateway_bridge.status(), ensure_ascii=False))
+        if path_only == "/api/gateway/groups":
+            return self.send(200, json.dumps(gateway_bridge.groups(), ensure_ascii=False))
+        if path_only == "/api/gateway/stats":
+            return self.send(200, json.dumps(gateway_bridge.stats(), ensure_ascii=False))
+        if path_only == "/api/gateway/messages":
+            qs = urllib.parse.parse_qs(parsed_req.query)
+            try:
+                lim = max(1, min(300, int((qs.get("limit") or ["120"])[0])))
+            except ValueError:
+                lim = 120
+            scope = (qs.get("cwd") or [""])[0].strip()
+            return self.send(200, json.dumps(gateway_bridge.messages(lim, cwd=scope or None), ensure_ascii=False))
+        if path_only == "/api/gateway/media":
+            qs = urllib.parse.parse_qs(parsed_req.query)
+            fp, ctype, err = gateway_bridge.get_media_file(
+                filename=(qs.get("file") or [""])[0],
+                media_id=(qs.get("media_id") or [""])[0],
+                message_id=(qs.get("message_id") or [""])[0],
+                conversation_id=(qs.get("conversation_id") or [""])[0],
+            )
+            if not fp:
+                return self.send(404, json.dumps({"ok": False, "msg": err or "not found"}, ensure_ascii=False))
+            with open(fp, "rb") as f:
+                blob = f.read()  # 不能叫 data：会把 do_GET 里的全局 data 变成局部变量，/api/data 直接报 UnboundLocalError
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(blob)))
+            self.send_header("Cache-Control", "private, max-age=3600")
+            self.end_headers()
+            self.wfile.write(blob)
+            return
+        if path_only == "/api/gm/status":
+            return self.send(200, json.dumps(gm_review.summary(), ensure_ascii=False))
+        if path_only == "/api/gm/apps":
+            qs = urllib.parse.parse_qs(parsed_req.query)
+            force = qs.get("refresh") == ["1"]
+            inc_hidden = qs.get("include_hidden") == ["1"]
+            try:
+                apps = gm_review.list_apps(force_refresh=force, include_hidden=inc_hidden)
+                sm = gm_review.summary()
+                return self.send(200, json.dumps({
+                    "ok": True,
+                    "env": "prod",
+                    "apps": apps,
+                    "hidden_apps_count": sm.get("hidden_apps_count", 0),
+                    "user_hidden_count": sm.get("user_hidden_count", 0),
+                }, ensure_ascii=False))
+            except Exception as ex:
+                return self._gm_error(ex)
+        if path_only == "/api/gm/publishes":
+            qs = urllib.parse.parse_qs(parsed_req.query)
+            try:
+                res = gm_review.query_publishes(
+                    app=(qs.get("app") or [""])[0],
+                    project=(qs.get("project") or [""])[0],
+                    platform=(qs.get("platform") or [""])[0],
+                    status=(qs.get("status") or [None])[0],
+                    code_num=(qs.get("code_num") or [None])[0],
+                    applicant=(qs.get("applicant") or [""])[0],
+                    approver=(qs.get("approver") or [""])[0],
+                    page=(qs.get("page") or [1])[0],
+                    limit=(qs.get("limit") or [20])[0],
+                    live=qs.get("live") == ["1"],
+                )
+                return self.send(200, json.dumps(res, ensure_ascii=False))
+            except Exception as ex:
+                return self._gm_error(ex)
+        if path_only == "/api/gm/publish":
+            qs = urllib.parse.parse_qs(parsed_req.query)
+            app_slug = (qs.get("app") or [""])[0].strip()
+            pub_id = (qs.get("id") or [""])[0].strip()
+            force = qs.get("refresh") == ["1"]
+            try:
+                res = gm_review.get_publish_detail(app_slug, pub_id, force=force)
+                return self.send(200, json.dumps(res, ensure_ascii=False))
+            except Exception as ex:
+                return self._gm_error(ex)
+        if path_only == "/api/gm/publish/progress":
+            qs = urllib.parse.parse_qs(parsed_req.query)
+            app_slug = (qs.get("app") or [""])[0].strip()
+            pub_id = (qs.get("id") or [""])[0].strip()
+            try:
+                prog = gm_review.check_progress(app_slug, pub_id)
+                return self.send(200, json.dumps({"ok": True, "env": "prod", "app": app_slug, "id": pub_id, "progress": prog}, ensure_ascii=False))
+            except Exception as ex:
+                return self._gm_error(ex)
+        if path_only == "/api/gm/audit":
+            qs = urllib.parse.parse_qs(parsed_req.query)
+            lim = (qs.get("limit") or [50])[0]
+            try:
+                lim_i = int(lim)
+            except ValueError:
+                lim_i = 50
+            return self.send(200, json.dumps({"ok": True, "env": "prod", "items": gm_review.list_audit(lim_i)}, ensure_ascii=False))
         if path_only == "/favorites.js":
             with open(os.path.join(HERE, "favorites.js"), "rb") as f:
                 return self.send(200, f.read(), "application/javascript; charset=utf-8")
@@ -1258,7 +1472,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/api/feeds"):
             mp = my_projects()
             pl = feeds.payload(allowed_projects=mp)
-            pl["pipeline"] = feeds.build_pipeline_summary(data.get("build_groups") or [], pl["uploads"], allowed_projects=mp)
+            pl["pipeline"] = feeds.build_pipeline_summary(data.get("build_groups") or [], pl["uploads"], allowed_projects=mp, versions=buildver, stores=storever)
             return self.send(200, json.dumps(pl, ensure_ascii=False))
         if self.path.startswith("/api/media"):
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
@@ -1372,7 +1586,7 @@ class Handler(BaseHTTPRequestHandler):
                 payload["my_projects"] = mp
                 payload["replies"] = load_json(STATE, {}).get("replies", {})
                 fpl = feeds.payload(allowed_projects=mp)
-                fpl["pipeline"] = feeds.build_pipeline_summary(payload["build_groups"], fpl["uploads"], allowed_projects=mp)
+                fpl["pipeline"] = feeds.build_pipeline_summary(payload["build_groups"], fpl["uploads"], allowed_projects=mp, versions=buildver, stores=storever)
                 payload["feeds"] = fpl
                 payload["health"] = health.payload()
                 epl = extras.payload()
@@ -1383,6 +1597,8 @@ class Handler(BaseHTTPRequestHandler):
                 payload["media_cache"] = media.cache_stats()
                 payload["jenkins"] = jk_perm
                 payload["identity"] = prof_snap
+                payload["gm_review"] = gm_review.summary()
+                payload["gateway"] = gateway_bridge.summary()
                 return self.send(200, json.dumps(payload, ensure_ascii=False))
         self.send(404, '{"error":"not found"}')
 
@@ -1412,6 +1628,8 @@ class Handler(BaseHTTPRequestHandler):
                     cur["name"] = new_name
                 if "jira" in body:
                     cur["jira"] = str(body.get("jira") or "").strip()
+                if "gm_app" in body:
+                    cur["gm_app"] = str(body.get("gm_app") or "").strip()
                 if "aliases" in body and isinstance(body.get("aliases"), list):
                     cur["aliases"] = [str(a).strip() for a in body["aliases"] if str(a).strip()]
                 if "enabled" in body:
@@ -1455,6 +1673,114 @@ class Handler(BaseHTTPRequestHandler):
                 refine.learn(force=True)
                 return self.send(200, json.dumps({"ok": True, **learning.payload()}, ensure_ascii=False))
             return self.send(400, '{"ok":false,"msg":"未知操作"}')
+        if path_only == "/api/autostart":
+            want = bool((body or {}).get("enabled"))
+            res = autostart.enable(DATA_DIR, _listen_port()) if want else autostart.disable(DATA_DIR, _listen_port())
+            return self.send(200, json.dumps(res, ensure_ascii=False))
+        if path_only == "/api/host/attach":
+            # CSM App 复用开机自启拉起的后台时，补交 safeStorage 解密后的凭证 / 通知地址（白名单、只写不读、需本机密钥）
+            key = autostart.read_host_key(DATA_DIR)
+            got = (self.headers.get("X-CSM-Host-Key") or "").strip()
+            if not key or not got or not hmac.compare_digest(key, got):
+                return self.send(403, '{"ok":false,"msg":"forbidden"}')
+            changed = autostart.apply_attach((body or {}).get("env") or {})
+            return self.send(200, json.dumps({"ok": True, "changed": changed}, ensure_ascii=False))
+        if path_only == "/api/gateway/config":
+            return self.send(200, json.dumps(gateway_bridge.save_config(body or {}), ensure_ascii=False))
+        if path_only == "/api/gateway/toggle":
+            return self.send(200, json.dumps(gateway_bridge.toggle(bool((body or {}).get("enabled"))), ensure_ascii=False))
+        if path_only == "/api/gateway/test-webhook":
+            return self.send(200, json.dumps(gateway_bridge.test_webhook(), ensure_ascii=False))
+        if path_only == "/api/gateway/send":
+            b = body or {}
+            return self.send(200, json.dumps(gateway_bridge.send_message(str(b.get("title") or ""), str(b.get("markdown") or "")), ensure_ascii=False))
+        if path_only == "/api/gateway/reset-session":
+            return self.send(200, json.dumps(gateway_bridge.reset_session(), ensure_ascii=False))
+        if path_only == "/api/gateway/stop-task":
+            return self.send(200, json.dumps(gateway_bridge.stop_task(str((body or {}).get("task_id") or "")), ensure_ascii=False))
+        if path_only == "/api/gateway/chat":
+            b = body or {}
+            return self.send(200, json.dumps(gateway_bridge.chat(
+                str(b.get("text") or ""),
+                sync_to_group=bool(b.get("sync_to_group", True)),
+                quoted_tag=str(b.get("quoted_tag") or ""),
+                image_files=list(b.get("image_files") or []),
+                target_cwd=str(b.get("target_cwd") or ""),
+            ), ensure_ascii=False))
+        if path_only == "/api/gateway/session-action":
+            b = body or {}
+            return self.send(200, json.dumps(gateway_bridge.session_action(str(b.get("action") or ""), str(b.get("key") or "")), ensure_ascii=False))
+        if path_only == "/api/gateway/upload-image":
+            b = body or {}
+            return self.send(200, json.dumps(gateway_bridge.upload_image(
+                str(b.get("data_base64") or ""),
+                filename=str(b.get("filename") or ""),
+            ), ensure_ascii=False))
+        if path_only == "/api/gateway/demand":
+            return self.send(200, json.dumps(gateway_demand((body or {}).get("ids") or []), ensure_ascii=False))
+        if path_only == "/api/gateway/approval":
+            b = body or {}
+            return self.send(200, json.dumps(gateway_bridge.decide_approval(str(b.get("id") or ""), bool(b.get("allow"))), ensure_ascii=False))
+        if path_only == "/api/gateway/clear-messages":
+            return self.send(200, json.dumps(gateway_bridge.clear_messages(), ensure_ascii=False))
+        if path_only == "/api/gm/oauth/start":
+            try:
+                res = gm_mcp.start_oauth(self._gm_redirect_uri())
+                return self.send(200, json.dumps(res, ensure_ascii=False))
+            except Exception as ex:
+                return self._gm_error(ex)
+        if path_only == "/api/gm/oauth/logout":
+            gm_mcp.clear_auth()
+            gm_review.clear_cache()
+            return self.send(200, json.dumps({"ok": True, **gm_review.summary()}, ensure_ascii=False))
+        if path_only == "/api/gm/apps/map":
+            project_name = str(body.get("project") or "").strip()
+            gm_app = str(body.get("gm_app") or "").strip()
+            if not project_name:
+                return self.send(400, json.dumps({"ok": False, "msg": "project 不能为空"}, ensure_ascii=False))
+            with cfg_lock:
+                projs = CFG.setdefault("projects", [])
+                target = next((p for p in projs if p.get("name") == project_name), None)
+                if not target:
+                    return self.send(404, json.dumps({"ok": False, "msg": "项目不存在"}, ensure_ascii=False))
+                if gm_app:
+                    for p in projs:
+                        if p is not target and str(p.get("gm_app") or "").strip().lower() == gm_app.lower():
+                            p["gm_app"] = ""
+                target["gm_app"] = gm_app
+                save_projects_cfg()
+            return self.send(200, json.dumps({"ok": True, "apps": gm_review.list_apps(force_refresh=False)}, ensure_ascii=False))
+        if path_only == "/api/gm/apps/hide":
+            try:
+                res = gm_review.set_app_hidden(body.get("app") or "", bool(body.get("hidden", True)))
+                return self.send(200, json.dumps({**res, "apps": gm_review.list_apps(force_refresh=False, include_hidden=True)}, ensure_ascii=False))
+            except Exception as ex:
+                return self._gm_error(ex)
+        if path_only == "/api/gm/apps/label":
+            try:
+                res = gm_review.set_app_label(body.get("app") or "", body.get("label") or "")
+                return self.send(200, json.dumps({**res, "apps": gm_review.list_apps(force_refresh=False, include_hidden=True)}, ensure_ascii=False))
+            except Exception as ex:
+                return self._gm_error(ex)
+        if path_only == "/api/gm/refresh":
+            return self.send(200, json.dumps(gm_review.trigger_refresh(force_apps=bool(body.get("force_apps"))), ensure_ascii=False))
+        if path_only == "/api/gm/publish/preview":
+            try:
+                res = gm_review.preview_action(
+                    body.get("app") or "",
+                    body.get("id") or "",
+                    body.get("action") or "",
+                    remark=body.get("remark") or "",
+                )
+                return self.send(200, json.dumps(res, ensure_ascii=False))
+            except Exception as ex:
+                return self._gm_error(ex)
+        if path_only == "/api/gm/publish/apply":
+            try:
+                res = gm_review.apply_plan(body.get("plan_id") or "", confirm=bool(body.get("confirm") is True))
+                return self.send(200 if res.get("ok") else 400, json.dumps(res, ensure_ascii=False))
+            except Exception as ex:
+                return self._gm_error(ex)
         if path_only == "/api/favorites":
             ok, msg = favorites.act(body)
             return self.send(200 if ok else 400, json.dumps({"ok": ok, "msg": msg}, ensure_ascii=False))
@@ -1668,6 +1994,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/req_handle":
             ok, msg = set_req_handle(str(body.get("id") or ""), body.get("value"))
             return self.send(200 if ok else 400, json.dumps({"ok": ok, "msg": msg}, ensure_ascii=False))
+        if self.path == "/api/msg/open":
+            ok, msg = open_message(str(body.get("id") or ""))
+            return self.send(200 if ok else 400, json.dumps({"ok": ok, "msg": msg}, ensure_ascii=False))
         if self.path == "/api/req_verify":
             ok, msg = start_verify(body.get("ids") or [])
             return self.send(200 if ok else 400, json.dumps({"ok": ok, "msg": msg}, ensure_ascii=False))
@@ -1872,6 +2201,17 @@ def favorite_detail(fid, before=8, after=12):
     for m in rows:           # 文档卡片的正文是一长串带参数的链接，整理成能读的
         m["content"] = re.sub(r"\[图片\]\s*", "", favorites.plain(m["content"], 5000)).strip()
     return True, {"ok": True, "item": it, "messages": rows, "omitted": 0, "later": max(0, len(post) - after)}
+
+
+def open_message(mid):
+    """在钉钉里定位到一条消息：前端只给消息 id，会话由后端从需求或消息记录里查，不接受外部传入的地址"""
+    with lock:
+        r = next((x for x in data.get("requirements") or [] if x.get("message_id") == mid), None) if mid else None
+        conv = (r or {}).get("conversation_id")
+    conv = conv or ((favorites.find_event(mid) or {}).get("conversation_id") if mid else None)
+    if not conv:
+        return False, "找不到这条消息，可能已超出保留时间"
+    return favorites.open_message(conv, mid)
 
 
 def req_detail(mid, before=12, after=20):
@@ -2176,7 +2516,7 @@ def desk_takeover(source, ref):
     if not t:
         return None
     if t["status"] in ("running", "applying", "diagnosing"):
-        return False, f"自主任务{autorun.STATUS_CN[t['status']]}，两边同时改会冲突；等它做完或先在「AI 任务」里停止，再桌面处理"
+        return False, f"自主任务{autorun.STATUS_CN[t['status']]}，两边同时改会冲突；等它做完或先在「智能任务」里停止，再桌面处理"
     if t["status"] in ("review", "error", "desktop") and t.get("session_id") and autorun.wt_alive(t):
         return autorun.takeover(t["id"])
     return None
@@ -2280,6 +2620,38 @@ def chat_text(e):
     since = (datetime.strptime(e["when"][:19], "%Y-%m-%d %H:%M:%S") - timedelta(hours=3)).strftime("%Y-%m-%d %H:%M:%S")
     msgs, _ = chat_transcript(e.get("conversation_id"), since, 200, e["when"][:19])
     return transcript_text(msgs)
+
+
+def gateway_close_loop(mid, content):
+    """网关需求闭环：引用原消息 @ 提需求的人（复用 reply_api 的去重、回执与「已处理」标记）"""
+    items = reply_items([mid])
+    if not items:
+        return False, "failed", "找不到这条需求的原消息"
+    me = [n for n in (refine._me or [me_name()]) if n]
+    info = reply.prepare(items, me)
+    ok, res = reply_api("send", {"ids": [mid], "content": content, "at": info.get("at") or [],
+                                 "target": info.get("target") or mid, "direct": bool(info.get("direct"))})
+    status = res.get("status") or ("delivered" if ok else "failed")
+    if res.get("dup"):
+        return False, "failed", res.get("msg") or "已经回复过"
+    return ok, status, res.get("detail") or res.get("msg") or ""
+
+
+def gateway_demand(ids):
+    """控制台「交给智能会话」：把需求原文（含来源群、提出人）交给网关智能分诊处理，做完自动闭环"""
+    items = reply_items(ids or [])
+    if not items:
+        return {"ok": False, "msg": "找不到这条需求"}
+    lead = items[0]
+    lines = []
+    for it in items:
+        lines.append(f"[{(it.get('when') or '')[5:16]}] {it.get('sender') or ''}：{(it.get('clean_content') or it.get('content') or '').strip()[:1500]}")
+    ai = lead.get("ai") or {}
+    a = {**ai, **(ai.get("merged") or {})}
+    head = f"钉钉群「{lead.get('chat') or lead.get('conversation_title') or ''}」的需求" + (f"（项目：{lead.get('project')}）" if lead.get("project") else "")
+    summary = f"\nAI 研判：{a.get('title')}" if a.get("title") else ""
+    text = f"{head}{summary}\n\n" + "\n".join(lines)
+    return gateway_bridge.demand(text, lead["message_id"])
 
 
 def reply_api(action, body):
@@ -2697,6 +3069,7 @@ def main():
     refine.OVERRIDES = lambda: load_json(STATE, {}).get("override") or {}
     refine.HANDLE_OVERRIDES = lambda: load_json(STATE, {}).get("handle_override") or {}
     handling.load()
+    refine.GATEWAY_BOT = gateway_bridge.bot_identity
     refine.CONTEXT = lambda: {"state": load_json(STATE, {}), "tasks": list((autorun.S.get("tasks") or {}).values())}
     threading.Thread(target=refine.loop, daemon=True).start()
     threading.Thread(target=weekly.sync_loop, args=(WEEKLY_CFG,), daemon=True).start()
@@ -2704,6 +3077,7 @@ def main():
     threading.Thread(target=feeds.loop, args=(project_of, agent.notify, my_projects), daemon=True).start()
     threading.Thread(target=health.loop, args=(monitor_alive, cardapprove.state, CFG["jira_base"], jira_token, CFG.get("repo_roots") or [], agent.notify), daemon=True).start()
     threading.Thread(target=extras.loop, args=(feeds.payload, lambda: data.get("build_groups") or [], build_digest_text, agent.notify), daemon=True).start()
+    buildver.init(repo_path_of)
     autorun.init(snapshot=snapshot, auth_repos=auth_repos, repo_path_of=repo_path_of, me_name=me_name, jira_token=jira_token,
                  jira_base=CFG["jira_base"], reply_send=auto_reply_send, root=ROOT,
                  build_req_ctx=req_ctx, build_jira_ctx=jira_ctx, req_discussion=req_discussion,
@@ -2725,6 +3099,15 @@ def main():
                    my_projects=my_projects, projects_in=projects_in, aliases=refine.ALIASES, config=lambda: refine._cfg,
                    ledger=autorun.ledger, add_reminder=extras.add_reminder)
     extend.start()
+    gm_review.init(projects_fn=lambda: list(CFG.get("projects") or []), notify_fn=agent.notify)
+    threading.Thread(target=gm_review.loop, daemon=True).start()
+    gateway_bridge.set_close_loop(gateway_close_loop)
+    gateway_bridge.start_if_enabled()
+    try:
+        autostart.ensure_host_key(DATA_DIR)
+        autostart.refresh_if_stale(DATA_DIR, _listen_port())
+    except Exception:
+        pass
     port = int(os.environ.get("CSM_ASSISTANT_PORT") or CFG.get("port") or 8787)
     try:
         os.makedirs(os.path.join(DATA_DIR, "logs"), exist_ok=True)
