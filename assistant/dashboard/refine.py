@@ -24,6 +24,7 @@ import learning
 import workprofile
 import archive
 import attribution
+import backfill
 import platform_compat
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -268,12 +269,12 @@ def recent_events(days=LOOKBACK_DAYS):
     since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
     out = []
     with open(EVENTS, encoding="utf-8") as f:
-        for line in f.readlines()[-20000 if days > LOOKBACK_DAYS else -8000:]:
+        for line in backfill.sort_lines(f.readlines()[-20000 if days > LOOKBACK_DAYS else -8000:]):
             try:
                 e = json.loads(line)
             except ValueError:
                 continue
-            if (e.get("create_time") or e.get("t") or "")[:10] >= since:
+            if backfill.keep(e, since):
                 out.append(e)
     return out
 

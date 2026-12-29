@@ -1,0 +1,22 @@
+/* 补消息：档案页里的那一块。颜色都用页面的变量，深浅两种主题跟着走 */
+.x-bf { margin: 4px 0 14px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 8px; display: flex; flex-direction: column; gap: 8px; }
+.x-bf-last { font-size: 12.5px; color: var(--ink-2); line-height: 1.6; }
+.x-bf-busy { font-size: 12.5px; color: var(--accent); }
+.x-bf-ctl { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.x-bf-ctl .x-bf-sel { width: auto; height: 28px; padding: 0 9px; font-size: 12px; min-width: 130px; }
+.x-bf-far { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-2); cursor: pointer; }
+.x-bf-list { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; padding-top: 10px; border-top: 1px solid var(--border); }
+.x-bf-quick { display: flex; gap: 14px; margin: 2px 0 4px; }
+.x-bf-group { margin-top: 8px; font-size: 11px; color: var(--ink-3); }
+.x-bf-row { display: flex; align-items: center; gap: 8px; padding: 5px 4px; border-radius: 6px; font-size: 12.5px; color: var(--ink); cursor: pointer; }
+.x-bf-row:hover { background: var(--surface-2); }
+.x-bf-row.x-bf-dim { color: var(--ink-3); }
+.x-bf-name { flex: none; max-width: 42%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.x-bf-tag { flex: none; padding: 0 6px; border-radius: 4px; font-size: 11px; background: var(--accent-bg); border: 1px solid var(--accent-bd); color: var(--ink-2); }
+.x-bf-num { flex: 1; min-width: 0; text-align: right; font-size: 12px; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.x-bf-list .x-bf-ctl { margin-top: 10px; }
+@media (max-width: 760px) {
+  .x-bf-row { flex-wrap: wrap; }
+  .x-bf-name { max-width: 100%; }
+  .x-bf-num { flex-basis: 100%; text-align: left; white-space: normal; }
+}

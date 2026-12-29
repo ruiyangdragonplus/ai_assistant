@@ -21,7 +21,8 @@ STATIC_TYPES = {".js": "application/javascript; charset=utf-8", ".css": "text/cs
 
 # 功能模块：各自在 import 时登记路由、循环和启动函数。某一个加载失败不影响别的。
 FEATURES = ["stats_api", "oplog_bridge", "observe", "opstats", "patrol", "command",
-            "replypolicy", "estimate", "schedule", "handback", "ladder", "connect", "pages", "chat"]
+            "replypolicy", "estimate", "schedule", "handback", "ladder", "connect", "pages", "chat",
+            "backfill"]
 
 ROUTES = {}        # (方法, 路径) -> 处理函数
 LOOPS = []         # (名字, 间隔秒, 函数)

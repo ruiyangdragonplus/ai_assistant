@@ -55,6 +55,7 @@ import jenkins
 import archive
 import attribution
 import extend
+import backfill as msgfill
 import worktime
 import favorites
 import gm_mcp
@@ -407,7 +408,7 @@ def collect_messages():
     me, res_waves = me_name(), {}
     if os.path.exists(EVENTS):
         with open(EVENTS, encoding="utf-8") as f:
-            lines = f.readlines()[-5000:]
+            lines = msgfill.sort_lines(f.readlines()[-5000:])
         for line in lines:
             try:
                 e = json.loads(line)
@@ -423,7 +424,7 @@ def collect_messages():
             if refine.is_gateway_bot(e) and not overrides.get(mid):
                 continue  # 网关机器人的播报不是需求；以前误判进来的也不再显示
             v = verdicts.get(mid)
-            if when[:10] < since and not v:
+            if not msgfill.keep(e, since) and not v:
                 continue
             rule_ok, rule_reason, cand = refine.rule_eval(e)
             is_res = resrelay.is_arrival(e, me) and refine.addressed_to_me(e)

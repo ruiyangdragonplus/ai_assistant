@@ -32,6 +32,7 @@
   var FEATURES = [
     "stats.js",
     "archive.js",
+    "backfill.js",
     "patrol.js",
     "command.js",
     "handback.js",

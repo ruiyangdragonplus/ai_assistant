@@ -22,6 +22,7 @@
     { title: "构建与标准操作", match: ["jenkins.", "commands", "ops."] },
     { title: "旁观与统计", match: ["observe.", "stats."] },
     { title: "巡检与指令", match: ["patrol.", "command.", "schedule."] },
+    { title: "补消息", match: ["backfill."], panel: "backfill" },
     { title: "沟通", match: ["reply.", "estimate.", "handback."] },
     { title: "升级", match: ["ladder."] }
   ];
@@ -174,6 +175,19 @@
     return row.node;
   }
 
+  // 有的组在设置项下面还带一块自己的界面（由另一个脚本提供）。那个脚本没加载上就不放
+  function panelOf(title) {
+    for (var i = 0; i < GROUPS.length; i++) {
+      var name = GROUPS[i].title === title ? GROUPS[i].panel : "";
+      if (!name) continue;
+      try {
+        var mod = X[name];
+        return mod && typeof mod.panel === "function" ? mod.panel() : null;
+      } catch (e) { return null; }
+    }
+    return null;
+  }
+
   function drawSide() {
     var list = [{ id: "me", name: "我" }, { id: "team", name: "团队" }].concat(S.projects.map(function (p) { return { id: p, name: p }; }));
     S.side.textContent = "";
@@ -198,6 +212,8 @@
       if (!rows.length) return;
       S.main.appendChild(el("div", { cls: "x-set-title", text: title }));
       rows.forEach(function (i) { S.main.appendChild(rowOf(i)); });
+      var extra = panelOf(title);
+      if (extra) S.main.appendChild(extra);
     });
   }
 

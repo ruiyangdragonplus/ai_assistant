@@ -23,6 +23,11 @@ if DASHBOARD_DIR not in sys.path:
 
 import platform_compat
 
+try:
+    import backfill
+except Exception:       # 补消息加载不了不能拖垮监听
+    backfill = None
+
 DATA_DIR = platform_compat.default_data_dir()
 TEMPLATE_CFG = os.path.join(HERE, "templates", "config.default.json")
 CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
@@ -293,6 +298,7 @@ def main():
     seen_set = set(seen)
     at_me_ids = set()
     pending = {}
+    filler = backfill.attach(sys.modules[__name__], cfg, my_names) if backfill else None
 
     while True:
         try:
@@ -308,6 +314,11 @@ def main():
                 pending[mid] = (pending[mid][0], kind, ev)
         except queue.Empty:
             pass
+
+        if filler:
+            for mid in filler.tick(seen_set, pending):       # 补消息：后台读好的，在这一圈里写进实时记录
+                seen.append(mid)
+                seen_set.add(mid)
 
         now = time.time()
         for mid in [m for m, (t, _, _) in pending.items() if now - t >= 2]:
