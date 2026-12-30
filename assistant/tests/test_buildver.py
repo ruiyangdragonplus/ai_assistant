@@ -45,12 +45,22 @@ class TestLookup(unittest.TestCase):
         for p in (mock.patch.object(buildver, "CACHE_FILE", os.path.join(self.dir, "c.json")), mock.patch.object(buildver, "_cache", None),
                   mock.patch.object(buildver, "_next_try", {}), mock.patch.object(buildver, "_pending", set()),
                   mock.patch.object(buildver, "_worker", object()), mock.patch.object(buildver, "_repo_of", lambda p: self.repo),
+                  mock.patch.object(buildver, "_missed", {}), mock.patch.object(buildver, "_from_api", self.no_api),
                   mock.patch.dict(os.environ, test_inplace_mode.GIT_ENV)):
             p.start()
             self.addCleanup(p.stop)
         self.origin, self.repo = os.path.join(self.dir, "origin"), os.path.join(self.dir, "repo")
         self.g(["init", "-b", "main", self.origin], self.dir)
         self.first = self.commit("1.0.1", "3")
+
+    def no_api(self, slug, sha):
+        raise AssertionError("测试里不该访问 GitHub")
+        yield
+
+    def objects(self):
+        """项目仓库里的全部对象和包文件：读版本号前后必须一模一样"""
+        pack = os.path.join(self.repo, ".git", "objects", "pack")
+        return self.g(["count-objects", "-v"], self.repo), sorted(os.listdir(pack)), self.g(["show-ref"], self.repo)
 
     def g(self, args, cwd):
         return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
@@ -75,12 +85,53 @@ class TestLookup(unittest.TestCase):
         self.assertEqual(buildver.version_at(self.repo, sha, "Android", JOB["job"]), {"version": "1.0.2", "code": "4"})
         self.assertIsNone(buildver.version_at(self.repo, "--help", "Android", JOB["job"]))
 
-    def test_missing_commit_is_fetched_without_touching_branches(self):
+    def test_missing_commit_is_read_without_writing_into_the_project_repo(self):
         self.g(["clone", self.origin, self.repo], self.dir)
-        sha, refs = self.commit("1.0.2", "4"), self.g(["show-ref"], self.repo)
+        sha, before = self.commit("1.0.2", "4"), self.objects()
         self.assertEqual(buildver.version_at(self.repo, sha, "Android", JOB["job"])["version"], "1.0.2")
-        self.assertEqual(self.g(["show-ref"], self.repo), refs)
+        self.assertEqual(self.objects(), before)
+        self.assertNotEqual(subprocess.run(["git", "cat-file", "-e", sha], cwd=self.repo, capture_output=True).returncode, 0)
         self.assertFalse(os.path.exists(os.path.join(self.repo, ".git", "FETCH_HEAD")))
+        self.assertEqual(os.listdir(os.path.join(self.dir, "buildver-tmp")), [])      # 临时仓库用完就删
+
+    def test_github_repo_reads_the_file_through_the_api(self):
+        self.g(["clone", self.origin, self.repo], self.dir)
+        sha, before = self.commit("1.0.2", "4"), self.objects()
+        self.g(["remote", "set-url", "origin", "git@github.com:Some-Org/Some.Repo.git"], self.repo)
+        asked = []
+
+        def api(slug, sha):
+            asked.append(slug)
+            yield "info_Android = AppInfo('Android', '1.0.2', '4', 'v', True)\n"
+        with mock.patch.object(buildver, "_from_api", api), \
+                mock.patch.object(buildver, "_from_scratch", side_effect=AssertionError("接口读到了就不该再建临时仓库")):
+            self.assertEqual(buildver.version_at(self.repo, sha, "Android", JOB["job"]), {"version": "1.0.2", "code": "4"})
+        self.assertEqual((asked, self.objects()), (["Some-Org/Some.Repo"], before))
+
+    def test_api_failure_falls_back_to_scratch_repo(self):
+        self.g(["clone", self.origin, self.repo], self.dir)
+        sha = self.commit("1.0.2", "4")
+        with mock.patch.object(buildver, "GITHUB_RE", buildver.re.compile(r"(origin)$")), \
+                mock.patch.object(buildver, "_from_api", lambda slug, sha: iter(())):
+            self.assertEqual(buildver.version_at(self.repo, sha, "Android", JOB["job"])["version"], "1.0.2")
+
+    def test_commit_without_version_file_is_not_looked_up_again_for_a_day(self):
+        self.g(["clone", self.origin, self.repo], self.dir)
+        self.g(["rm", "-rq", "Tools"], self.origin)
+        self.g(["commit", "-m", "no version"], self.origin)
+        sha = self.g(["rev-parse", "HEAD"], self.origin)
+        self.assertIsNone(buildver.version_at(self.repo, sha, "Android", JOB["job"]))
+        with mock.patch.object(buildver, "_remote_texts", side_effect=AssertionError("一天内不该再联网")):
+            self.assertIsNone(buildver.version_at(self.repo, sha, "Android", JOB["job"]))
+
+    def test_unreachable_remote_is_retried_and_leaves_nothing_behind(self):
+        self.g(["clone", self.origin, self.repo], self.dir)
+        sha = self.commit("1.0.2", "4")
+        self.g(["remote", "set-url", "origin", os.path.join(self.dir, "gone")], self.repo)
+        self.assertIsNone(buildver.version_at(self.repo, sha, "Android", JOB["job"]))
+        self.assertEqual((buildver._missed, os.listdir(os.path.join(self.dir, "buildver-tmp"))), ({}, []))
+        self.g(["remote", "set-url", "origin", self.origin], self.repo)
+        self.assertEqual(buildver.version_at(self.repo, sha, "Android", JOB["job"])["version"], "1.0.2")
 
     def test_build_is_looked_up_in_background_then_cached(self):
         self.g(["clone", self.origin, self.repo], self.dir)
