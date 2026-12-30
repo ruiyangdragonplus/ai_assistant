@@ -1,0 +1,556 @@
+"""钉钉消息分诊工具：是不是找我的、归哪个项目、什么时候该先问。"""
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from gateway.projects import ProjectRegistry  # noqa: E402
+from datetime import datetime  # noqa: E402
+
+import triage  # noqa: E402
+from triage import _append, learn_from_task, review, Tasks, Triage, pending, reply, split_quote, unity_editors  # noqa: E402
+
+
+def ev(content, mid="m1", chat="核心群", sender="小王", kind="all-group", when="2026-12-29 12:00:00", conv="c1", **kw):
+    return {"message_id": mid, "content": content, "chat": chat, "sender": sender, "kind": kind, "create_time": when,
+            "conversation_id": conv, "mentioned": False, "quoted_sender": "", **kw}
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        projects = []
+        for n, alias in (("FindTM2", "findtm2"), ("RoomMatch2", "roommatch")):
+            path = os.path.join(self.dir, "code", n)
+            os.makedirs(path)
+            projects.append({"name": n, "path": path, "aliases": [alias]})
+        self.put("projects.json", projects)
+        self.put("profile.json", {"user_name": "陈小明", "jira_display_name": "Xiaoming Chen"})
+        self.registry = ProjectRegistry([self.dir], scan_siblings=False)
+
+    def put(self, name, obj):
+        with open(os.path.join(self.dir, name), "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False)
+
+    def make(self, answer=None):
+        self.prompts = []
+
+        def ai(prompt):
+            self.prompts.append(prompt)
+            return json.dumps(answer)
+
+        return Triage(self.dir, use_ai=False, ai_call=ai if answer else None, registry=self.registry)
+
+
+class TriageTest(Base):
+    def test_split_quote(self):
+        self.assertEqual(split_quote("好的\n[引用] 小王: 出包了吗"), ("好的", "小王", "出包了吗"))
+        self.assertEqual(split_quote("好的"), ("好的", "", ""))
+
+    def test_by_hand(self):
+        """我亲手说的话要认得出来，工具代发的不算"""
+        t, me = self.make(), "陈小明"
+        self.assertTrue(t.by_hand(ev("安卓的直接打开\n[引用] 陈小明: @小王 要不要藏", sender=me, quoted_sender=me)))
+        self.assertTrue(t.by_hand(ev("先别做了", sender=me)))
+        self.assertFalse(t.by_hand(ev("@小王  改好了\n[引用] 小王: 好了吗", sender=me, quoted_sender="小王")))
+        self.assertFalse(t.by_hand(ev("先别做了")))
+
+    def test_jira_notice(self):
+        """工作通知里的工单是机器人发的，经办人是我的不能漏"""
+        def note(kind="CREATED", status="开放", who="Xiaoming Chen", chat="工作通知:某公司"):
+            return ev(f"# JIRA  ISSUE_{kind}\n\n____\n\n## [FTM2-9](https://x/browse/FTM2-9) 点了没反应\n\n类型: 故障 优先级: 重要 状态: {status} 经办人: {who}\n\n____", chat=chat, sender="AI小龙")
+        t = self.make()
+        for e in (note(), note("GENERIC", "重新打开"), note("COMMENTED", "处理中")):
+            self.assertEqual((t.jira(e), t.ignored(e), t.mine(e)), ("FTM2-9", False, "Jira 工单"))
+        for e in (note(who="Hao Deng"), note("GENERIC", "处理中"), note("COMMENTED", "已解决"), note(chat="构建通知")):
+            self.assertEqual((t.jira(e), t.ignored(e)), ("", True))
+
+    def test_review_ignores_own_closing(self):
+        """自己收尾评论的跳过不算进复盘次数；相关性判断的跳过要算，好检查有没有误杀"""
+        t = self.make()
+        log = os.path.join(t.dir, "triage_log.jsonl")
+        for i in range(30):
+            _append(log, {"msg": f"c{i}", "why_mine": "Jira 工单", "action": "skip"})
+        self.assertFalse(review(t)["due"])
+        for i in range(20):
+            _append(log, {"msg": f"s{i}", "why_mine": "答我的提问", "action": "skip"})
+        self.assertTrue(review(t)["due"])
+
+    def test_build_failed(self):
+        """我触发的包打失败要推，开始、成功、别人触发的不推"""
+        def note(status="failure", who="Xiaoming Chen", sender="包包下载"):
+            return ev(f"# [find_tm2 » FindTM2_Android_Debug](https://jenkins.x.vip/job/find_tm2/job/FindTM2_Android_Debug/)\n---\n- 任务：[#25](https://jenkins.x.vip/job/find_tm2/25/)\n"
+                      f"- 状态：<font color=#F5222D>{status}</font>\n- 持续时间：8 min\n- 执行人：{who}\n- 变更：477d0b7 修 failure 提示（Xiaoming Chen）", chat="FindTM2打包通知群", sender=sender)
+        t = self.make()
+        for e in (note(), note(sender="AI小龙"), note(sender="Jenkins 通知助手")):
+            self.assertEqual((t.build_failed(e), t.ignored(e), t.mine(e)), (True, False, "打包失败"))
+        for e in (note("start"), note("success"), note(who="Abby Liu")):
+            self.assertEqual((t.build_failed(e), t.ignored(e)), (False, True))
+        self.assertFalse(t.build_failed(note(sender="王小虎")))  # 人转发的走普通规则
+
+    def test_bot_alert_to_me(self):
+        """机器人在项目群 @ 我的玩家问题、告警要推；没 @ 我的、播报类的不推"""
+        ask = "🟡 Happy Town · 点关卡没反应 \n 1 位玩家 · 01-02 03:04 \n 问题 #12 ·  {}@小王"
+        t = self.make()
+        for text in (ask.format("@陈小明 "), ask.format("＠陈小明 "), "FindTM2：存档偶尔读不出 \n 问题 ：进度会丢，玩家反馈没查 \n 要做 \n •＠陈小明 下个版本带上", "线上崩溃率告警 @陈小明"):
+            for sender in ("AI小龙", "工具人小龙"):
+                e = ev(text, chat="FindTM2", sender=sender)
+                self.assertEqual((t.alert(e), t.ignored(e), bool(t.mine(e))), (True, False, True), text)
+        for text in (ask.format(""), "玩家反馈 · find_tm2 · 游戏故障 \n 领不了宝箱", "# find_tm2 协议导出 Failed\n异常 @陈小明", "# [prod] find_tm2 构建 Failed @陈小明 告警",
+                     "# [a » b](https://jenkins.x.vip/job/a/)\n状态：start 问题 #1 @陈小明", "com.a.b uploaded @陈小明 问题 #3", "⏰ 逾期提醒 \n 问题 #12 玩家卡关，已逾期 2 天 @陈小明",
+                     "考勤异常 @陈小明", "早上好 @陈小明", "收到\n[引用] 小王: 玩家卡关 @陈小明"):
+            e = ev(text, chat="FindTM2", sender="AI小龙")
+            self.assertEqual((t.alert(e), t.ignored(e)), (False, True), text)
+        self.assertTrue(t.ignored(ev(ask.format("@陈小明"), chat="FindTM2", sender="Claude")))
+        t.gateway_group = "g1"
+        self.assertTrue(t.ignored({**ev(ask.format("@陈小明"), sender="AI小龙"), "conversation_id": "g1"}))
+
+    def test_bot_alert_project(self):
+        """正文点了产品名就按产品名，没有就按群名；群名认不出才问"""
+        t = self.make()
+        body = "🟡 {} · 点关卡没反应 \n 1 位玩家 \n 问题 #12 · @陈小明"
+        for product, chat, want in (("Happy Town", "FindTM2", ("FindTM2", "dispatch")), ("RoomMatch", "FindTM2", ("RoomMatch2", "dispatch")), ("Happy Town", "客服群", ("", "ask"))):
+            r = t.route(ev(body.format(product), chat=chat, sender="AI小龙"), [])
+            self.assertEqual((r["project"], r["action"]), want)
+
+    def test_closing_comment(self):
+        """自己发修复说明紧接着就解决，不用推；别人的评论要推"""
+        def note(kind, status, sec, key="FTM2-9"):
+            when = datetime.fromtimestamp(base + sec).strftime("%Y-%m-%d %H:%M:%S")
+            return ev(f"# JIRA  ISSUE_{kind}\n\n## [{key}](https://x/browse/{key}) 点了没反应\n\n类型: 故障 优先级: 重要 状态: {status} 经办人: Xiaoming Chen\n", f"{kind}{sec}{key}",
+                      chat="工作通知:某公司", sender="AI小龙", when=when)
+        t = self.make()
+        base = time.time() - 600
+        c = note("COMMENTED", "处理中", 0)
+        self.assertTrue(t.closing(c, [c, note("GENERIC", "已解决", 15)]))
+        self.assertIs(t.closing(c, [c]), False)
+        self.assertIs(t.closing(c, [c, note("GENERIC", "已解决", 15, "FTM2-8")]), False)
+        self.assertIs(t.closing(c, [c, note("GENERIC", "已解决", 400)]), False)
+        self.assertIs(t.closing(note("CREATED", "开放", 0), []), False)
+        base = time.time() - 10
+        c = note("COMMENTED", "处理中", 0)
+        self.assertIsNone(t.closing(c, [c]))
+
+    def test_mine(self):
+        t = self.make()
+        self.assertEqual(t.mine(ev("x", kind="all-direct")), "单聊")
+        self.assertEqual(t.mine(ev("x", mentioned=True)), "@我")
+        self.assertEqual(t.mine(ev("行\n[引用] 陈小明: 好了")), "引用我")
+        self.assertEqual(t.mine(ev("小明，包取不到")), "点名")
+        self.assertEqual(t.mine(ev("包挂了"), {"is_req": True, "owner": "陈小明"}), "研判归我")
+        self.assertEqual(t.mine(ev("包挂了"), {"is_req": True, "owner": "小李"}), "")
+        self.assertEqual(t.mine(ev("行\n[引用] 小王: 找小明")), "")  # 引用内容里出现名字不算点名
+
+    def test_answer_without_mention(self):
+        """我 @ 过对方，对方不 @ 不引用直接回话（2026-12-29 漏过「2个玩法完全分开吧」）。"""
+        t = self.make()
+        ask = ev("@王小虎  @晓悠  道具要不要分开？", "q", sender="陈小明", when="2026-12-29 12:00:00")
+        def why(text, sender="王小虎", when="2026-12-29 12:30:00", more=(), **kw):
+            e = ev(text, "a", sender=sender, when=when, **kw)
+            return t.mine(e, None, [ask, *more, e])
+        self.assertEqual(why("完全分开吧"), "答我的提问")
+        self.assertEqual(why("可以", sender="周晓悠"), "答我的提问")  # @ 里只写了名
+        self.assertEqual(why("吃饭去", sender="小李"), "")  # 没 @ 过他
+        self.assertEqual(why("@小李 你看下"), "")  # 在跟别人说
+        self.assertEqual(why("好的\n[引用] 小李: 发你了"), "")
+        self.assertEqual(why("分开", when="2026-12-29 21:00:00"), "")  # 隔太久
+        self.assertEqual(why("分开", conv="c2"), "")  # 别的群
+        chatter = [ev("嗯", f"x{i}", sender="王小虎", when=f"2026-12-29 12:1{i}:00") for i in range(3)]
+        self.assertEqual(why("对了还有个事", more=chatter), "")
+
+    def test_answer_relevance(self):
+        ask, e = ev("@王小虎 道具要不要分开？", "q", sender="陈小明"), ev("分开吧", "a", sender="王小虎")
+        self.assertEqual(self.make().relevance(e, ask)["related"], "unsure")  # 没有 AI：不判无关
+        self.assertEqual(self.make({"related": "no", "why": "在约饭"}).relevance(e, ask)["related"], "no")
+        t = self.make({"related": "yes", "point": "道具要不要分开"})
+        self.assertEqual(t.relevance(e, ask)["point"], "道具要不要分开")
+        self.assertIn("道具要不要分开", self.prompts[0])
+        near = ev("就叫 findtm2 吗", "n", sender="小李", when="2026-12-29 12:00:00")
+        t.relevance(e, ask, [ask, near, e, ev("别的群", "z", conv="c9")])
+        self.assertIn("就叫 findtm2 吗", self.prompts[-1])  # 中间别人问的话要给 AI 看
+        self.assertNotIn("别的群", self.prompts[-1])
+        self.assertEqual(self.make({"related": "maybe"}).relevance(e, ask)["related"], "unsure")
+
+    def test_ignored(self):
+        t = self.make()
+        self.assertTrue(t.ignored(ev("x", sender="陈小明")))
+        self.assertTrue(t.ignored(ev("x", sender="包包下载")))
+        self.assertFalse(t.ignored(ev("x")))
+
+    def test_named_project_beats_chat_name(self):
+        r = self.make().route(ev("findtm2 是双端吗", chat="roommatch核心讨论"), [])
+        self.assertEqual((r["project"], r["action"]), ("FindTM2", "dispatch"))
+
+    def test_chat_name_alone_is_not_enough(self):
+        e = ev("商店图不用换", chat="roommatch核心讨论")
+        r = self.make().route(e, [])
+        self.assertEqual((r["action"], r["candidates"]), ("ask", ["RoomMatch2"]))
+        t = self.make({"project": "RoomMatch2", "confidence": 0.95, "basis": "explicit", "reason": "群名"})
+        self.assertEqual(t.route(e, [])["action"], "ask")
+
+    def test_follows_the_only_project_named_recently(self):
+        t = self.make({"project": "__general__", "confidence": 0.6, "basis": "context", "reason": "没点名"})
+        e, near = ev("要提前预定开启买量", chat="roommatch核心讨论"), ev("findtm2 是双端吗", "a", when="2026-12-29 11:50:00")
+        r = t.route(e, [near])
+        self.assertEqual((r["project"], r["source"], r["action"]), ("FindTM2", "topic", "ask"))
+        for evs in ([near, ev("roommatch 也看下", "b", when="2026-12-29 11:55:00")],  # 点过两个项目
+                    [ev("findtm2 是双端吗", "a", when="2026-12-29 11:30:00")],  # 隔太久
+                    [ev("findtm2 是双端吗", "a", conv="c2", when="2026-12-29 11:50:00")]):  # 别的群
+            self.assertNotEqual(t.route(e, evs)["project"], "FindTM2")
+        self.assertEqual(t.route(ev("roommatch 的图别换"), [near])["project"], "RoomMatch2")  # 本人点了名以本人为准
+
+    def test_project_named_only_in_recent_picture(self):
+        """先发一张截图再说「这个项目」：项目名只在图里。"""
+        t = self.make({"project": "__general__", "confidence": 0.3, "basis": "context", "reason": "没点名"})
+        e, pic = ev("这个项目要重新上线的话要做几件事", chat="roommatch核心讨论"), ev("[图片消息](mediaId=@x)拉一下人", "pic", when="2026-12-29 11:59:00")
+        self.assertNotEqual(t.route(e, [pic])["project"], "FindTM2")
+        self.put("img_desc.json", {"pic": "钉钉群「Findtm2市场研发沟通群」"})
+        r = t.route(e, [pic])
+        self.assertEqual((r["project"], r["action"]), ("FindTM2", "ask"))  # 承接上文，没有研判印证不直接派
+        self.assertIn("Findtm2市场研发沟通群", self.prompts[-1])
+        # 没说「这个项目」、别人发的图、隔太久的图，都不拿来判断
+        for e2, p2 in ((ev("要做几件事", chat="roommatch核心讨论"), pic), (e, {**pic, "sender": "别人"}),
+                       (e, {**pic, "create_time": "2026-12-29 11:50:00"})):
+            t.route(e2, [p2])
+            self.assertNotIn("Findtm2市场研发沟通群", self.prompts[-1])
+
+    def test_content_guess_against_chat_name_asks(self):
+        t = self.make({"project": "FindTM2", "confidence": 0.95, "basis": "content", "reason": "功能像"})
+        self.assertEqual(t.route(ev("转盘按自然日重置", chat="roommatch核心讨论"), [])["action"], "ask")
+        self.assertEqual(t.route(ev("转盘按自然日重置", chat="日常群"), [])["action"], "dispatch")
+
+    def test_requirement_verdict_settles_or_conflicts(self):
+        e = ev("商店图不用换", chat="roommatch核心讨论")
+        self.put("ai_reqs.json", {"m1": {"project": "FindTM2"}})
+        t = self.make({"project": "RoomMatch2", "confidence": 0.95, "basis": "explicit", "reason": "群名"})
+        self.assertEqual((t.route(e, [])["project"], t.route(e, [])["action"]), ("FindTM2", "dispatch"))
+        r = self.make().route(ev("roommatch 的商店图不用换"), [])  # 本人点了名，和研判对不上
+        self.assertEqual((r["action"], r["candidates"]), ("ask", ["RoomMatch2", "FindTM2"]))
+        self.assertNotIn("需求研判", json.dumps(t.route(e, [], hint=False), ensure_ascii=False))
+
+    def test_context_only_from_same_chat_before_message(self):
+        t = self.make({"project": "FindTM2", "confidence": 0.9, "basis": "content", "reason": "x"})
+        evs = [ev("上文甲", "a", when="2026-12-29 11:50:00"), ev("以后的话", "b", when="2026-12-29 12:10:00"),
+               ev("别的群", "c", conv="c2", when="2026-12-29 11:55:00"), ev("太久以前", "d", when="2026-12-29 08:00:00")]
+        evs.append(ev("findtm2 是双端吗", "e", when="2026-12-29 11:52:00"))
+        t.route(ev("继续"), evs, hint=False)
+        self.assertIn("〔FindTM2〕小王：findtm2 是双端吗", self.prompts[0])
+        self.assertIn("上文甲", self.prompts[0])
+        for x in ("以后的话", "别的群", "太久以前"):
+            self.assertNotIn(x, self.prompts[0])
+
+
+class FakeHost:
+    def __init__(self, prev=None, status="delivered", lost=False):
+        self.prev, self.status, self.lost, self.sent = prev, status, lost, []
+
+    def call(self, path, body=None):
+        if path.endswith("prepare"):
+            return {"ok": True, "at": [{"id": "u1", "name": "小王"}], "target": body["ids"][0], "direct": False, "prev": self.prev}
+        self.sent.append(body)
+        return {"ok": False, "lost": True} if self.lost else {"ok": True, "status": self.status}
+
+
+class ReplyTest(Base):
+    def setUp(self):
+        super().setUp()
+        os.makedirs(os.path.join(self.dir, "logs"))
+        with open(os.path.join(self.dir, "logs", "monitor.pid"), "w") as f:
+            f.write(str(os.getpid()))
+        self.log(ev("包好了吗", "q"), ev("别的群", "x", conv="c2"), ev("我自己找到了", "n"))
+        self.t = self.make()
+
+    def log(self, *rows):
+        with open(os.path.join(self.dir, "logs", "events.jsonl"), "a", encoding="utf-8") as f:
+            for r in rows:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+    def test_preview_never_sends_and_shows_later_messages(self):
+        h = FakeHost()
+        r = reply(self.t, h, "q", "好了")
+        self.assertEqual((h.sent, r["ok"], r["seen"], len(r["new_messages"])), ([], False, "n", 1))
+        self.assertIn("我自己找到了", r["new_messages"][0])
+
+    def test_send_only_if_nothing_new(self):
+        h = FakeHost()
+        self.assertTrue(reply(self.t, h, "q", "好了", seen="n")["ok"])
+        self.assertTrue(h.sent[0]["mark_done"])
+        self.log(ev("等等", "n2"))
+        r = reply(self.t, h, "q", "好了", seen="n")
+        self.assertEqual((len(h.sent), r["ok"], r["seen"], len(r["new_messages"])), (1, False, "n2", 1))
+
+    def test_partial_keeps_pending(self):
+        h = FakeHost()
+        reply(self.t, h, "q", "还在查", seen="n", partial=True)
+        self.assertFalse(h.sent[0]["mark_done"])
+
+    def test_replied_or_unknown_not_resent(self):
+        h = FakeHost(prev={"status": "delivered"})
+        self.assertFalse(reply(self.t, h, "q", "好了", seen="n")["ok"])
+        self.assertTrue(reply(self.t, h, "q", "补充", seen="n", update=True)["ok"])
+        h = FakeHost(prev={"status": "unknown"})
+        self.assertFalse(reply(self.t, h, "q", "好了", seen="n", update=True)["ok"])
+        self.assertEqual(h.sent, [])
+
+    def test_reply_dollar_is_not_swallowed(self):
+        """两个 $ 之间的字会被钉钉当公式吞掉"""
+        r = reply(self.t, FakeHost(), "q", "$2.99 档加 150 金币，$6.99 档加 300；$x$")
+        self.assertEqual(r["text"], "2.99 美元档加 150 金币，6.99 美元档加 300；＄x＄")
+
+    def test_reply_sent_outside_assistant_is_noticed(self):
+        self.log(ev("好了\n[引用] 小王: 包好了吗", "mine", sender="陈小明"))
+        h = FakeHost()
+        self.assertIn("已经回复过", reply(self.t, h, "q", "好了", seen="mine")["msg"])
+        self.assertEqual(h.sent, [])
+
+    def test_correction_wins_and_teaches(self):
+        self.assertFalse(self.t.correct("q", "没有的项目")["ok"])
+        self.assertTrue(self.t.correct("q", "FindTM2", "群名误导")["ok"])
+        self.assertEqual(self.t.route(ev("包好了吗", "q"), [])["source"], "correct")
+        t = self.make({"project": "RoomMatch2", "confidence": 0.9, "basis": "content", "reason": "x"})
+        t.route(ev("今天的包好了吗", "q2"), [])
+        self.assertIn("「包好了吗」→ FindTM2", self.prompts[0])
+        t.route(ev("包好了吗", "q"), [], hint=False)  # 评测时不能把答案给它看
+        self.assertNotIn("「包好了吗」→ FindTM2", self.prompts[1])
+
+    def test_learns_from_where_task_really_went(self):
+        log = os.path.join(self.dir, "triage_log.jsonl")
+        _append(log, {"msg": "q", "action": "dispatch", "project": "RoomMatch2", "reason": "群名"})
+        _append(log, {"msg": "n", "action": "dispatch", "project": "FindTM2"})
+        self.assertFalse(review(self.t)["due"])
+        self.assertEqual(learn_from_task(self.t, ["q", "n", "FTM2-7"], "FindTM2"), ["q"])  # 分对的、不是消息的不记
+        self.assertEqual(learn_from_task(self.t, ["q"], "FindTM2"), [])
+        got = review(self.t, mark=True)
+        self.assertEqual((got["due"], got["total"], got["corrected"][0]["should"]), (True, 2, "FindTM2"))
+        self.assertEqual((review(self.t)["due"], review(self.t)["total"]), (False, 0))
+
+    def test_unclear_result_is_not_success(self):
+        for h in (FakeHost(status="unknown"), FakeHost(lost=True)):
+            r = reply(self.t, h, "q", "好了", seen="n")
+            self.assertEqual((r["ok"], r["status"]), (False, "unknown"))
+
+    def test_blocks_secrets_and_dead_monitor(self):
+        h = FakeHost()
+        for x in ("https://a/robot/send?access_token=1", "文件在 /Users/me/a.txt", ""):
+            self.assertFalse(reply(self.t, h, "q", x, seen="n")["ok"])
+        os.remove(os.path.join(self.dir, "logs", "monitor.pid"))
+        self.assertFalse(reply(self.t, h, "q", "好了", seen="n")["ok"])
+        self.assertEqual(h.sent, [])
+
+
+    def test_backfilled_message_order(self):
+        """补收的旧消息写在日志后面：回复它之前，时间上在它之后、日志里却在它前面的话也要给人看"""
+        self.log(ev("早先漏掉的问题", "old", when="2026-12-29 11:00:00", backfill=True))
+        r = reply(self.t, FakeHost(), "old", "好了")
+        self.assertEqual((r["seen"], len(r["new_messages"])), ("old", 2))
+        # 发之前又补进来一条更早的，也算没看过
+        self.log(ev("更早的", "older", when="2026-12-29 10:00:00", backfill=True))
+        h = FakeHost()
+        self.assertFalse(reply(self.t, h, "q", "好了", seen="old")["ok"])
+        self.assertEqual(h.sent, [])
+
+    def test_no_reply_while_subscription_lost(self):
+        """进程活着但订阅没了，群里的新消息看不到，不能发"""
+        self.put("logs/listen_state.json", {"pid": os.getpid(), "checked_at": time.time(), "missing": ["all-group"]})
+        h = FakeHost()
+        self.assertIn("群消息", reply(self.t, h, "q", "好了", seen="n")["msg"])
+        self.assertEqual(h.sent, [])
+
+
+class WatchListenTest(Base):
+    """watch：不能只看进程号；补收来的旧答复不能当成新的执行"""
+
+    def setUp(self):
+        super().setUp()
+        os.makedirs(os.path.join(self.dir, "logs"))
+        with open(os.path.join(self.dir, "logs", "monitor.pid"), "w") as f:
+            f.write(str(os.getpid()))
+        self.now = time.time()
+
+    def problem(self, probe=None, health=None, **state):
+        if state:
+            self.put("logs/listen_state.json", {"pid": os.getpid(), "checked_at": self.now, "missing": [], **state})
+        calls = []
+
+        def ask():
+            calls.append(1)
+            return probe
+        self.calls = calls
+        return (health or triage.ListenHealth(self.dir, probe=ask)).problem(self.now)
+
+    def test_reports_from_monitor_state(self):
+        self.assertEqual(self.problem(missing=[]), "")
+        got = self.problem(missing=["all-group", "at-me"])
+        self.assertIn("订阅丢失：群消息、＠我", got)
+        self.assertIn("自动重建", got)
+        self.assertEqual(self.calls, [])  # 监听自己查过了，不再多查一次
+        self.assertIn("补收", self.problem(gap=self.now - 600, fill_error="network"))
+        os.remove(os.path.join(self.dir, "logs", "monitor.pid"))
+        self.assertIn("没在运行", self.problem(missing=[]))
+
+    def test_checks_itself_when_monitor_does_not(self):
+        """旧版监听不写自检结果，或自检停了：watch 自己核对，但要低频"""
+        seen = []
+        h = triage.ListenHealth(self.dir, probe=lambda: seen.append(1) or ["all-direct"])
+        got = h.problem(self.now)
+        self.assertIn("订阅丢失：单聊", got)
+        self.assertIn("重启助手", got)
+        for i in range(60):
+            self.assertEqual(h.problem(self.now + i * 5), got)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(self.problem(probe=[], checked_at=self.now - 7200, missing=["at-me"]), "")  # 过期的结论不作数
+        h = triage.ListenHealth(self.dir, probe=lambda: None)
+        self.assertEqual(h.problem(self.now), "")  # 一时查不到不等于丢了
+        h.problem(self.now + 700)
+        self.assertIn("核对不了", h.problem(self.now + 2000))
+
+    def run_watch(self, *rows, tasks=()):
+        stamp = lambda ago: datetime.fromtimestamp(self.now - ago).strftime("%Y-%m-%d %H:%M:%S")  # noqa: E731
+        self.put("logs/listen_state.json", {"pid": os.getpid(), "checked_at": self.now, "missing": []})
+        self.put("triage_tasks.json", list(tasks))
+        self.put("triage_cursor.json", [])
+        with open(os.path.join(self.dir, "logs", "events.jsonl"), "w", encoding="utf-8") as f:
+            for ago, e in rows:
+                f.write(json.dumps({**e, "t": stamp(0), "create_time": stamp(ago)}, ensure_ascii=False) + "\n")
+        self.put("ai_reqs.json", {e["message_id"]: {"is_req": False} for _, e in rows})
+        out = []
+
+        class Stop(Exception):
+            pass
+
+        def stop(_):
+            raise Stop
+        with mock.patch("builtins.print", side_effect=lambda x, **k: out.append(json.loads(x))), mock.patch.object(triage.time, "sleep", stop):
+            for _ in range(2):  # 重挂一次监听，不能再报一遍
+                try:
+                    triage.watch(self.make(), os.path.join(self.dir, "triage_cursor.json"))
+                except Stop:
+                    pass
+        return {x["msg"]: x for x in out if x.get("msg")}, [x["msg"] for x in out if x.get("msg")]
+
+    def test_backfilled_answers_are_not_fresh_orders(self):
+        me = "陈小明"
+        task = {"refs": ["q"], "project": "FindTM2", "session": "s", "title": "t", "status": "open", "at": ""}
+        got, order = self.run_watch(
+            (1300, ev("要不要合 release？", "q", sender=me)),
+            (1200, ev("合吧", "say", sender=me, backfill=True)),
+            (1100, ev("@小王 先别合，还有问题", "later", sender=me)),
+            (900, ev("@陈小明 看下 findtm2", "miss", backfill=True, mentioned=True)),
+            (5, ev("@陈小明 roommatch 也看下", "live", mentioned=True)), tasks=[task])
+        self.assertEqual(len(order), len(set(order)))
+        late = got["say"]["late"]
+        self.assertEqual((late["minutes"], late["confirm_first"]), (20, True))
+        self.assertIn("先别合", late["after"][0])
+        self.assertFalse(got["miss"]["late"]["confirm_first"])
+        self.assertIsNone(got["live"]["late"])
+
+    def test_backfilled_message_already_dispatched_is_skipped(self):
+        for status in ("open", "closed"):
+            task = {"refs": ["miss"], "project": "FindTM2", "session": "s", "title": "t", "status": status, "at": ""}
+            got, _ = self.run_watch((900, ev("@陈小明 看下 findtm2", "miss", backfill=True, mentioned=True)), tasks=[task])
+            self.assertEqual(got, {})
+
+
+class PendingTest(unittest.TestCase):
+    def test_same_scope_as_widget(self):
+        d = {"my_projects": ["A"], "mine": {"req": ["r1", "r2", "r3"]},
+             "requirements": [{"message_id": "r1", "show": True, "project": "A", "req_root": "r1"}, {"message_id": "r2", "show": True, "project": "A", "req_root": "r1"},
+                              {"message_id": "r3", "show": True, "project": "B"}, {"message_id": "r4", "show": True, "project": "A"}],
+             "promises": {"open": [{"id": "p1", "due": "2026-12-29 12:30:00"}, {"id": "p2", "due": "2026-12-30 12:00:00"}]},
+             "waits": {"open": [{"id": "w1", "due": "2026-12-29 12:30:00"}]},
+             "jira": {"mine": [{"key": "A-1", "mapped_project": "A"}, {"key": "B-1", "mapped_project": "B"}]}}
+        got = pending(d, datetime(2026, 12, 29, 12, 0))
+        self.assertEqual([(x["type"], x["id"]) for x in got], [("我答应的", "p1"), ("新需求", "r1"), ("Jira", "A-1")])
+
+
+class TasksTest(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.t = Tasks(os.path.join(d.name, "t.json"))
+
+    def test_same_session_merges(self):
+        self.t.add(["m1"], "A", "s1", "甲")
+        self.t.add(["m2"], "A", "s1", "甲")
+        self.assertEqual([x["refs"] for x in self.t.open("A")], [["m1", "m2"]])
+
+    def test_closing_one_ref_keeps_the_rest(self):
+        self.t.add(["J-1", "J-2"], "A", "s1", "甲")
+        self.assertEqual(self.t.close("J-1"), [])
+        self.assertEqual(len(self.t.open("A")), 1)
+        self.t.add(["J-1"], "A", "s1")  # 返工
+        self.assertEqual(self.t.close("J-2"), [])
+        self.assertEqual(len(self.t.close("J-1")), 1)
+        self.t.add(["J-3", "J-4"], "A", "s2", "乙")
+        self.assertEqual(len(self.t.close("s2")), 1)  # 给会话 ID 整条关掉
+
+    def test_one_at_a_time_per_project(self):
+        self.assertEqual(self.t.add(["m1"], "A", "", "甲")["status"], "open")
+        self.assertEqual(self.t.add(["m1"], "A", "s1")["session"], "s1")
+        self.assertEqual(self.t.add(["m2"], "A", "s2", "乙")["status"], "queued")
+        self.assertEqual(self.t.add(["m3"], "B", "s3", "丙")["status"], "open")  # 别的项目不受影响
+        self.assertEqual(self.t.add(["m2"], "A", "s2")["status"], "queued")
+        self.t.close("m1")
+        self.assertEqual((self.t.add(["m2"], "A", "s2")["status"], self.t.open("A")[0]["session"]), ("open", "s2"))
+        self.assertEqual(len(self.t.close("m2")), 1)
+        self.assertEqual([x["project"] for x in self.t.open()], ["B"])
+
+
+class UnityTest(unittest.TestCase):
+    def test_only_real_editor_of_that_project(self):
+        exe = "/Applications/Unity/Hub/Editor/2022.3.62f2/Unity.app/Contents/MacOS/Unity"
+        ps = f"""  11 {exe} -projectpath /w/FindTM2/FindTM2 -useHub -accessToken SECRET
+  12 {exe} -adb2 -batchMode -name AssetImportWorker0 -projectPath /w/FindTM2/FindTM2
+  13 {exe} -projectPath /w/FindTM2_old/x
+  14 {exe} -projectPath /w/My Game/Client -logFile a.log
+  15 grep Unity"""
+        got = unity_editors("/w/FindTM2", ps)
+        self.assertEqual(got, [{"pid": 11, "version": "2022.3.62f2", "path": "/w/FindTM2/FindTM2"}])
+        self.assertEqual([x["pid"] for x in unity_editors("/w/My Game", ps)], [14])
+
+
+class DecisionTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.d = triage.decision_dir(self.tmp.name)
+
+    def test_withdrawn_when_gateway_is_down(self):
+        r = triage.ask_decision(self.tmp.name, "出包吗", "", ["出", "不出"], wait=0.1)
+        self.assertFalse(r["ok"])
+        self.assertEqual(triage.decision.rows(self.d), [])
+
+    def test_bad_input_is_refused(self):
+        for opts in (["出"], ["出", "出"], ["出", "x" * 21], ["出", "[不出]"]):
+            self.assertFalse(triage.ask_decision(self.tmp.name, "出包吗", "", opts, wait=0.1)["ok"])
+        self.assertIn("不该发", triage.ask_decision(self.tmp.name, "出包吗", "见 /Users/x/a.md", ["出", "不出"], wait=0.1)["msg"])
+
+    def test_only_the_asker_gets_the_answer(self):
+        mine = triage.decision.create(self.d, "我问的", "", ["出", "不出"])["id"]
+        other = triage.decision.create(self.d, "别人问的", "", ["出", "不出"], owner="local_x")["id"]
+        for i in (mine, other):
+            triage.decision.patch(self.d, i, answer={"option": "出", "text": "出"})
+        self.assertEqual([g["decision"] for g in triage.new_answers(self.tmp.name)], [mine])
+        self.assertIn("只能由它领", triage.wait_answer(self.tmp.name, other, "local_y")["msg"])
+        self.assertNotIn("delivered", triage.decision.load(self.d, other))  # 别人来领不影响它
+        self.assertEqual(triage.wait_answer(self.tmp.name, other, "local_x")["choice"], "出")
+        self.assertIn("领过", triage.wait_answer(self.tmp.name, other, "local_x")["msg"])
+
+    def test_answer_reported_once(self):
+        x = triage.decision.create(self.d, "出包吗", "背景", ["出", "不出"], project="A", session="local_1")
+        self.assertEqual(triage.new_answers(self.tmp.name), [])
+        triage.decision.patch(self.d, x["id"], answer={"option": "出", "text": "出"})
+        got = triage.new_answers(self.tmp.name)
+        self.assertEqual([(g["decision"], g["choice"], g["session"]) for g in got], [(x["id"], "出", "local_1")])
+        self.assertEqual(triage.new_answers(self.tmp.name), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

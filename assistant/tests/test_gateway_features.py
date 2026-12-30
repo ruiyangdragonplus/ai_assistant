@@ -12,7 +12,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 
-from gateway import GatewayService, approval  # noqa: E402
+from gateway import GatewayService, approval, decision  # noqa: E402
 from gateway import features as gf  # noqa: E402
 from gateway.executor import ExecutionResult  # noqa: E402
 from gateway.transport import GatewayMessage  # noqa: E402
@@ -223,6 +223,89 @@ class ApprovalTests(_Base):
             svc.handle_message(_msg("b1", "允许 ap-00000a"), "允许 ap-00000a")
             self.assertTrue(json.load(open(approval.dec_path(d, "ap-00000a"), encoding="utf-8"))["allow"])
 
+
+class DecisionTests(_Base):
+    def ask(self, svc, **kw):
+        return decision.create(svc.decision_dir(), "出 1.0.6 正式包吗", "已合 release", ["出整包", "先不出"], project="FoodFlow1", **kw)["id"]
+
+    def test_push_once_with_buttons_and_click(self):
+        import urllib.parse as up
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            svc, ex, ob, paths = self.make(tmp)
+            did = self.ask(svc)
+            svc._scan_decisions()
+            svc._scan_decisions()
+            asked = [x for x in self.texts(ob) if "需要你决定" in x]
+            self.assertEqual(len(asked), 1)
+            links = [up.unquote(x) for x in re.findall(r"dtmd://dingtalkclient/sendMessage\?content=([^)]+)", asked[0])]
+            self.assertEqual(links, [f"选 {did} 出整包", f"选 {did} 先不出"])
+            svc.handle_message(_msg("m1", links[1]), links[1])
+            self.assertEqual(decision.load(svc.decision_dir(), did)["answer"]["option"], "先不出")
+            svc.handle_message(_msg("m2", links[0]), links[0])  # 再点别的不改结果
+            self.assertEqual(decision.load(svc.decision_dir(), did)["answer"]["option"], "先不出")
+            self.assertIn("已经选了", self.texts(ob)[-1])
+            self.assertEqual(len(ex.sessions), 0)  # 决策答复不进分诊
+
+    def test_own_words_number_closed_and_unknown(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            svc, ex, ob, paths = self.make(tmp)
+            d = svc.decision_dir()
+            a, b, c = self.ask(svc), self.ask(svc), self.ask(svc)
+            svc.handle_message(_msg("m1", f"{a} 出整包，转包也开"), f"{a} 出整包，转包也开")
+            self.assertEqual({k: decision.load(d, a)["answer"][k] for k in ("option", "text")}, {"option": "", "text": "出整包，转包也开"})
+            svc.handle_message(_msg("m2", f"选 {b}"), f"选 {b}")
+            self.assertTrue(decision.is_open(decision.load(d, b)))
+            svc.handle_message(_msg("m3", f"{b} 2"), f"{b} 2")
+            self.assertEqual(decision.load(d, b)["answer"]["option"], "先不出")
+            decision.patch(d, c, closed="出整包")
+            svc.handle_message(_msg("m4", f"选 {c} 先不出"), f"选 {c} 先不出")
+            self.assertNotIn("answer", decision.load(d, c))
+            svc.handle_message(_msg("m5", "选 jc-ffffff 出整包"), "选 jc-ffffff 出整包")
+            self.assertIn("没有编号", self.texts(ob)[-1])
+            self.assertEqual(len(ex.sessions), 0)
+
+    def test_click_arrives_with_bot_mention(self):
+        """钉钉实际发出来的是「@Claude 选 jc-… 出整包」（2026-12-29 漏认，网关另开了一个会话去出包）。"""
+        for raw in ("@Claude 选 {} 出整包", "@Claude  {} 1", "选 {}：出整包。"):
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+                svc, ex, ob, paths = self.make(tmp)
+                did = self.ask(svc)
+                svc.handle_message(_msg("m1", raw.format(did)), raw.format(did))
+                self.assertEqual(decision.load(svc.decision_dir(), did)["answer"]["option"], "出整包", raw)
+                self.assertEqual(len(ex.sessions), 0)
+
+    def test_buttons_work_through_the_real_inbox(self):
+        """从收消息那一步走起：点按钮带来的「@Claude」要去掉，审批和决策都要认得（2026-12-28 审批点了允许却超时拒绝）。"""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            svc, ex, ob, paths = self.make(tmp)
+            did, d = self.ask(svc), svc.approval_dir()
+            os.makedirs(d, exist_ok=True)
+            approval._atomic_write(approval.req_path(d, "ap-00000a"), {"id": "ap-00000a", "ts": time.time(), "tool": "Bash", "detail": "git push -f", "reason": "强推", "cwd": tmp})
+            svc._scan_approvals()
+            svc._injected_inbound = FakeInbound([(True, [], ""), (True, [_msg("b1", "@Claude 允许 ap-00000a"), _msg("b2", f"@Claude 选 {did} 先不出")], "")])
+            svc.poll_once()
+            svc.store.mark_initialized(1.0, "", [])
+            svc.poll_once()
+            self.assertTrue(json.load(open(approval.dec_path(d, "ap-00000a"), encoding="utf-8"))["allow"])
+            self.assertEqual(decision.load(svc.decision_dir(), did)["answer"]["option"], "先不出")
+            self.assertEqual(len(ex.sessions), 0)
+
+    def test_any_message_with_an_id_never_starts_a_task(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            svc, ex, ob, paths = self.make(tmp)
+            did = self.ask(svc)
+            svc.handle_message(_msg("m1", f"那个 {did} 等明天再说"), f"那个 {did} 等明天再说")
+            self.assertEqual(decision.load(svc.decision_dir(), did)["answer"]["text"], "那个 等明天再说")
+            self.assertEqual(len(ex.sessions), 0)
+
+    def test_closed_before_sent_is_not_pushed(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            svc, ex, ob, paths = self.make(tmp)
+            decision.patch(svc.decision_dir(), self.ask(svc), closed="先不出")
+            svc._scan_decisions()
+            self.assertFalse(any("需要你决定" in x for x in self.texts(ob)))
+
+
 class ResumeAndQueueTests(_Base):
     def test_inflight_persisted_and_resumed(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
@@ -249,6 +332,80 @@ class ResumeAndQueueTests(_Base):
             self.assertTrue(_wait(lambda: len(ex.sessions) == 1))
             ex.sessions[0]._on_result(ExecutionResult(ok=True, text="修好了", session_id="s1"))
             self.assertEqual(svc.store.get_kv("inflight"), {})
+
+    def test_job_list_previews_unfinished_session_work(self):
+        """「智能任务」列表预览：处理中 / 等审批 / 排队 / 等后台任务都要列出来，做完就消失。"""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            ai = lambda _p: '{"project": "MergeX11", "confidence": 0.9, "reason": "另一张单子", "kind": "new", "projects": []}'
+            svc, ex, ob, paths = self.make(tmp, ai=ai)
+            self.assertEqual(svc.job_list(), [])
+            svc.handle_message(_msg("m1", "x11 修一下引导"), "x11 修一下引导")
+            self.assertTrue(_wait(lambda: len(ex.sessions) == 1 and svc.job_list()))
+            x11 = paths["MergeX11"]
+            with svc._live_lock:
+                svc._slots[x11].turn["notes"] = [{"at": "10:00", "text": "**先看**引导代码"}, {"at": "10:01", "text": "", "acts": {"cmd": 1}}]
+            j = svc.job_list()[0]
+            self.assertEqual((j["status"], j["project"], j["key"], j["stop_key"], j["note"]), ("running", "MergeX11", x11, x11, "先看引导代码"))
+            self.assertIn("修一下引导", j["title"])
+            svc.handle_message(_msg("m2", "再看下商店价格表"), "再看下商店价格表")
+            self.assertTrue(_wait(lambda: [x["status"] for x in svc.job_list()] == ["running", "queued"]))
+            self.assertIn("商店价格表", svc.job_list()[1]["title"])
+            svc._approval_open["ap-1"] = {"id": "ap-1", "cwd": x11, "project": "MergeX11", "reason": "强制推送"}
+            j = svc.job_list()[0]
+            self.assertEqual(j["status"], "approval")
+            self.assertIn("强制推送", j["note"])
+            svc._approval_open.clear()
+            svc._queues.clear()
+            with svc._live_lock:
+                svc._slots[x11].background = ["等构建"]
+            ex.sessions[0]._on_result(ExecutionResult(ok=True, text="等构建结果", session_id="s1", waiting=True))
+            j = svc.job_list()[0]
+            self.assertEqual(j["status"], "background")
+            self.assertIn("等构建", j["note"])
+            ex.sessions[0]._on_result(ExecutionResult(ok=True, text="修好了", session_id="s1"))
+            self.assertEqual(svc.job_list(), [])
+
+    def test_job_history_and_detail(self):
+        """做完的会话任务进历史：详情 id 前后不变，带原话、过程、结果；重启后还在；清空聊天记录时一起清。"""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            svc, ex, ob, paths = self.make(tmp)
+            svc.handle_message(_msg("m1", "x11 修一下引导"), "x11 修一下引导")
+            self.assertTrue(_wait(lambda: len(ex.sessions) == 1 and svc.job_list()))
+            x11 = paths["MergeX11"]
+            jid = svc.job_list()[0]["id"]
+            self.assertNotIn("prompt", svc.job_list()[0])  # 列表只给摘要，全文走详情接口
+            svc._handle_live_progress("先看引导代码", x11)
+            svc._handle_live_activity("Bash git status", x11)
+            d = svc.job_detail(jid)
+            self.assertTrue(d["live"])
+            self.assertEqual((d["prompt"], d["notes"][0]["text"], d["notes"][0]["acts"]), ("x11 修一下引导", "先看引导代码", {"cmd": 1}))
+            # 中途追加一句：两段结论都保留，仍是同一条任务
+            svc.send_from_ui("还有按钮也改下", sync_to_group=False, target_cwd=x11)
+            self.assertTrue(_wait(lambda: svc._slots[x11].in_flight == 2))
+            ex.sessions[0]._on_result(ExecutionResult(ok=True, text="引导修好了", session_id="s1"))
+            self.assertEqual(svc.job_history(), [])
+            ex.sessions[0]._on_result(ExecutionResult(ok=True, text="按钮也改了", session_id="s1", cost_usd=0.2))
+            self.assertEqual([(h["id"], h["status"], h["project"]) for h in svc.job_history()], [(jid, "done", "MergeX11")])
+            d = svc.job_detail(jid)
+            self.assertFalse(d["live"])
+            self.assertIn("（追加）还有按钮也改下", d["prompt"])
+            self.assertIn("引导修好了", d["result"])
+            self.assertIn("按钮也改了", d["result"])
+            self.assertEqual(d["notes"][0]["text"], "先看引导代码")
+            # 中止的也留底
+            svc.send_from_ui("再看下日志", sync_to_group=False, target_cwd=x11)
+            self.assertTrue(_wait(lambda: svc.job_list()))
+            svc.session_action("stop", x11)
+            self.assertEqual(sorted(h["status"] for h in svc.job_history()), ["done", "stopped"])
+            # 重启后还在；App 退出打断的不算结束（会自动续接）
+            svc.send_from_ui("接着看", sync_to_group=False, target_cwd=x11)
+            self.assertTrue(_wait(lambda: svc.job_list()))
+            svc.stop()
+            svc2, _ex, _ob, _p = self.make(tmp, projects=(os.path.join(tmp, "assistant-data"), paths))
+            self.assertEqual(len(svc2.job_history()), 2)
+            self.assertIsNone(svc2.job_detail("nope"))
+            svc2.clear_job_history()
+            self.assertEqual(svc2.job_history(), [])
 
     def test_new_request_queued_while_busy(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
@@ -423,6 +580,71 @@ class TerminalAndFileTests(_Base):
             self.assertEqual(sent, [img])
             body = self.texts(ob)[-1]
             self.assertIn("已发到群：`shot.png`", body)
+
+
+class AckReactionTests(_Base):
+    class _Inbound(FakeInbound):
+        def __init__(self, batches, fail=0):
+            super().__init__(batches)
+            self.reactions = []
+            self.fail = fail
+
+        def add_reaction(self, message_id, emoji):
+            self.reactions.append((message_id, emoji))
+            return (False, "网络波动") if len(self.reactions) <= self.fail else (True, "")
+
+    def _run(self, tmp, msgs, cfg=None, fail=0):
+        svc, _ex, _ob, _paths = self.make(tmp, cfg=cfg)
+        ib = self._Inbound([(True, [], ""), (True, msgs, ""), (True, msgs, "")], fail=fail)
+        svc._injected_inbound = ib
+        handled = []
+        svc.handle_message = lambda m, t: handled.append(m.message_id)
+        for _ in range(3):
+            self.assertTrue(svc.poll_once()[0])
+        return ib, handled
+
+    @staticmethod
+    def _m(mid, text, sender="owner_1"):
+        return GatewayMessage(mid, "cid_gw", sender, "主人" if sender == "owner_1" else "路人", text, time.time() + 5)
+
+    def test_ack_once_and_only_for_accepted(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            ib, handled = self._run(tmp, [self._m("a1", "x11 修个 bug"), self._m("a2", "hi", "stranger")])
+            self.assertTrue(_wait(lambda: ib.reactions))
+            time.sleep(0.1)
+            self.assertEqual(ib.reactions, [("a1", "OK")])
+            self.assertEqual(handled, ["a1"])
+
+    def test_ack_disabled(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            ib, handled = self._run(tmp, [self._m("a1", "x11 修个 bug")], cfg={"ack_emoji": ""})
+            time.sleep(0.1)
+            self.assertEqual(ib.reactions, [])
+            self.assertEqual(handled, ["a1"])
+
+    def test_ack_retries_and_never_blocks_task(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            ib, handled = self._run(tmp, [self._m("a1", "x11 修个 bug")], fail=1)
+            self.assertEqual(handled, ["a1"])
+            self.assertTrue(_wait(lambda: len(ib.reactions) == 2, timeout=5))
+
+
+class AckOtherGroupTests(_Base):
+    def _calls(self, tmp, cid, cfg=None):
+        from unittest import mock
+        svc, _ex, _ob, _paths = self.make(tmp, cfg=cfg)
+        calls = []
+        with mock.patch("gateway.service.DwsGroupPollInbound.add_reaction", autospec=True,
+                        side_effect=lambda ib, mid, emoji: (calls.append((ib.group_id, mid, emoji)) or (True, ""))):
+            svc.ack_other_group(cid, "m1")
+            time.sleep(0.1)
+        return calls
+
+    def test_other_group(self):
+        for cid, cfg, want in (("cid_other", None, [("cid_other", "m1", "OK")]), ("cid_gw", None, []),  # 网关群收到时已经贴过
+                               ("cid_other", {"ack_other_groups": False}, []), ("cid_other", {"ack_emoji": ""}, [])):
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+                self.assertEqual(self._calls(tmp, cid, cfg), want)
 
 
 class ChildEnvTests(unittest.TestCase):

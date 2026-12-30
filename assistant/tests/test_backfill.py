@@ -631,6 +631,48 @@ class RunnerTest(Base):
         self.assertEqual(r.tick(set(), {}), [])     # 没停过，开关打开得再晚也不补
         self.assertEqual(dws.calls, [])
 
+    # ---- 监听程序自己会补收的那段让给它
+    def host(self, hours=24):
+        self.mon.FILL_MAX_SEC = hours * 3600
+        self.mon.fetch_history = lambda start: ([], True)
+
+    def test_gap_inside_what_the_listener_fills_itself_is_left_to_it(self):
+        self.on()
+        self.host()
+        dws = self.world()
+        self.alive(ago(hours=8))
+        r = self.runner(dws)
+        self.assertEqual(r.tick(set(), {}), [])
+        self.assertEqual(dws.calls, [])
+        self.assertIsNone(self.state().get("last"))
+        self.assertEqual(store.load_json(backfill._p("alive.json"), {}).get("host_fill_sec"), 24 * 3600)
+
+    def test_longer_gap_only_fills_the_part_the_listener_does_not_reach(self):
+        self.on()
+        self.host()
+        self.live(self.my_live())
+        dws = FakeDws([conv("g1", "甲项目沟通群"), conv("d1", "张三", "direct")],
+                      {"g1": [msg("g1-old", ago(hours=50), "提个需求：改第三关"), msg("g1-new", ago(hours=4))],
+                       "d1": [msg("d1-new", ago(hours=3), "在吗")]})
+        self.alive(ago(hours=60))
+        r = self.runner(dws)
+        self.assertEqual(r.tick(set(), {}), ["g1-old"])              # 一天以内的那两条留给监听程序自己补
+        end = next(a[a.index("--end") + 1] for a in dws.calls if a[1] == "+recent-conversations")
+        self.assertEqual(end, ago(hours=24, minutes=-backfill.HOST_OVERLAP_MIN))
+
+    def test_manual_look_is_not_limited_by_what_the_listener_fills(self):
+        self.on()
+        self.host()
+        self.look(self.world())
+        self.assertEqual({r["key"]: r["new"] for r in self.preview()["rows"]}, {"d1": 1, "g1": 1})
+
+    def test_status_tells_how_long_the_listener_fills_itself(self):
+        self.on()
+        self.host(hours=12)
+        r = self.runner(self.world())
+        r.tick(set(), {})
+        self.assertEqual(backfill.status()["host_fill_hours"], 12.0)
+
     def test_limit_keeps_the_unread_ones_in_the_list(self):
         self.on(max_conversations=1)
         dws = self.world()
@@ -846,9 +888,10 @@ class DownstreamTest(Base):
     def test_listener_is_wired(self):
         import inspect
         src = inspect.getsource(monitor_dws.main)
-        self.assertIn("backfill.attach(", src)
+        self.assertIn("msgfill.attach(", src)       # 导入时换了名字：监听程序里另有一个叫 backfill 的函数
         self.assertIn(".tick(seen_set, pending)", src)
-        self.assertIs(monitor_dws.backfill, backfill)
+        self.assertIs(monitor_dws.msgfill, backfill)
+        self.assertTrue(callable(monitor_dws.backfill))          # 主线自己的补收还在，没有被顶掉
 
 
 # ---------------------------------------------------------------- 面板的接口

@@ -21,6 +21,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "webhook_keyword": "",     # 可选：自定义关键词
     "notify_at_me": True,      # Webhook 回复时 @本人 userId 增强手机端提醒
     "notify_progress": False,  # 默认关闭：避免每发一条消息就在钉钉群多刷一条进度消息
+    "ack_emoji": "OK",         # 收到群消息后立刻在该消息上贴的表情（钉钉表情名），留空 = 不贴
+    "ack_other_groups": True,  # 其他群里同事派给我的需求，研判成立后也贴（以本人身份）
     "bot_name": "Claude",      # 仅用于显示与自发过滤匹配
     "allowed_sender_ids": [],
     "allowed_sender_names": [],
@@ -52,7 +54,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "projects_extra": [],          # 手工补充项目：[{"name", "path", "aliases", "keywords", "description"}]
     "scan_sibling_repos": True,    # 自动把已登记项目同级目录下的其他 git 仓库也纳入候选
     "route_ai": True,              # 规则判不出时用 AI 判定
-    "route_model": "haiku",
+    "route_model": "haiku",        # 分诊用的模型，与 default_model 互不影响
     "route_auto_threshold": 0.85,  # ≥ 此置信度直接派发
     "route_ask_threshold": 0.5,    # 介于两者之间：问一句（回数字确认）；低于：列候选反问
     "route_sticky_sec": 600,       # 多久内的短消息默认承接上一条的项目
@@ -122,6 +124,7 @@ def normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     cfg["allow_self"] = bool(cfg["allow_self"])
     cfg["notify_at_me"] = bool(cfg["notify_at_me"])
     cfg["notify_progress"] = bool(cfg["notify_progress"])
+    cfg["ack_other_groups"] = bool(cfg["ack_other_groups"])
     cfg["reply_with_prefix"] = bool(cfg["reply_with_prefix"])
     cfg["smart_routing"] = bool(cfg["smart_routing"])
     cfg["scan_sibling_repos"] = bool(cfg["scan_sibling_repos"])
@@ -161,6 +164,7 @@ def normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
         "webhook_url",
         "webhook_secret",
         "webhook_keyword",
+        "ack_emoji",
         "bot_name",
         "default_cwd",
         "default_model",

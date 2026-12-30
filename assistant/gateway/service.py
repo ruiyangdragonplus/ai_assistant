@@ -19,6 +19,8 @@ from . import router
 from .assign import Assignment, ProjectAssigner, is_followup, make_cli_ai_call
 from .executor import MISROUTE_HINT, ClaudeExecutor, ExecutionResult, build_agent_prompt, build_task_prompt
 from .features import CLOSE_LOOP_HINT, FILE_HINT, FeaturesMixin
+from .claims import ClaimsMixin
+from .jobs import JobsMixin, add_prompt
 from .projects import Project, ProjectRegistry, _path_key, _norm_path
 from .store import GatewayStore
 from .transport import (
@@ -35,6 +37,7 @@ from .transport import (
 
 _NOISE_RE = re.compile(r"^\[(动画表情|表情|语音|图片|视频|红包|撤回|系统消息)\]$")
 _BACKOFF_STEPS = (4, 10, 30, 60)
+_LISTEN_ERROR_AFTER = 3  # 连续几次拉取群消息失败后才在界面提示
 
 
 def _now_str() -> str:
@@ -149,7 +152,7 @@ def _msg_ts(m: dict[str, Any]) -> float:
         return 0.0
 
 
-class GatewayService(FeaturesMixin):
+class GatewayService(FeaturesMixin, JobsMixin, ClaimsMixin):
     """编排轮询、过滤、路由、Claude 执行与回发。
 
     支持注入 inbound / outbound / executor / task_hook 以便单元测试或宿主扩展。
@@ -183,7 +186,8 @@ class GatewayService(FeaturesMixin):
         self._task_sem = threading.Semaphore(max(1, int(self._cfg.get("max_concurrent_tasks") or 1)))
         self._state_lock = threading.Lock()
         self._last_poll_at = ""
-        self._last_error = ""
+        self._last_error = ""     # 最近一次发送失败（下次发送成功时清除）；对应的消息上也会标「同步钉钉失败」
+        self._poll_error = ""     # 监听群消息的失败原因（监听恢复就清除）
         self._fail_count = 0
         self._running = False
         self._handled_count = 0
@@ -209,6 +213,8 @@ class GatewayService(FeaturesMixin):
         self._injected_route_ai = route_ai_call
         self.assigner = ProjectAssigner(self.registry, ai_call=self._make_route_ai_call(self._cfg))
         self._features_init()
+        self._jobs_init()
+        self._claims_init()
 
     @staticmethod
     def _new_tag() -> str:
@@ -325,6 +331,7 @@ class GatewayService(FeaturesMixin):
         self.store.reset_for_group(cfg.get("group_id", ""))
         self.ensure_owner(force=False)
         self._stop_event.clear()
+        self._claims_join()
         self._running = True
         self._thread = threading.Thread(target=self._loop, name="dingtalk-claude-gateway", daemon=True)
         self._thread.start()
@@ -338,6 +345,7 @@ class GatewayService(FeaturesMixin):
         self._running = False
         self._reaper_stop.set()
         self._close_live_session()
+        self._claims_shutdown()
         th = self._thread
         if th is not None and th.is_alive() and th is not threading.current_thread():
             th.join(timeout=5.0)
@@ -350,15 +358,19 @@ class GatewayService(FeaturesMixin):
             ok, err = self.poll_once()
             if ok:
                 self._fail_count = 0
+                with self._state_lock:
+                    self._poll_error = ""  # 监听恢复就清掉，别等到下次发消息
                 wait = max(2, int(cfg.get("poll_interval_sec") or 4))
             else:
                 self._fail_count += 1
                 idx = min(self._fail_count - 1, len(_BACKOFF_STEPS) - 1)
                 wait = _BACKOFF_STEPS[idx]
                 with self._state_lock:
-                    self._last_error = err
+                    self._poll_error = err
             self._stop_event.wait(wait)
         self._running = False
+        with self._state_lock:
+            self._poll_error = ""
 
     def _outbound_configured(self, cfg: dict[str, Any] | None = None) -> bool:
         if self._injected_outbound is not None:
@@ -536,6 +548,8 @@ class GatewayService(FeaturesMixin):
             quoted_text=q_text,
         )
         tgt = (target_cwd or "").strip()
+        if tgt and not local_paths and self._reassign_from_scope(body, tgt, msg, cfg):
+            return {"ok": True, "message": rec, "synced": synced, "sync_error": sync_error}
         if tgt and not router.parse_command(prompt_text):
             if tgt == "__general__":
                 self.store.add_route_recent("", "", prompt_text)
@@ -584,12 +598,14 @@ class GatewayService(FeaturesMixin):
                 return False
             sess = slot.session
             was_busy = slot.in_flight > 0 or sess is not None
+            ended = slot.turn if slot.in_flight > 0 else None
             slot.session = None
             slot.in_flight = 0
             slot.pending.clear()
             slot.turn = None
             hb = slot.hb_stop
             slot.hb_stop = None
+        self._record_job(ended, key, slot.project, "stopped")
         if hb is not None:
             hb.set()
         if sess is not None:
@@ -597,6 +613,7 @@ class GatewayService(FeaturesMixin):
                 sess.stop()
             except Exception:
                 pass
+        self._claim_settle(key)
         return was_busy
 
     def _close_live_session(self) -> bool:
@@ -796,11 +813,12 @@ class GatewayService(FeaturesMixin):
                     )
                 continue
 
-            matched, cleaned = router.strip_prefix(msg.text, cfg.get("require_prefix", ""))
+            matched, cleaned = router.strip_prefix(router.strip_bot_mention(msg.text, cfg.get("bot_name") or "Claude"), cfg.get("require_prefix", ""))
             if not matched or not cleaned:
                 continue
             with self._state_lock:
                 self._handled_count += 1
+            self._ack_received(inbound, msg, cfg)
             img_refs = gw_media.extract_images(cleaned, msg.raw)
             file_refs = gw_media.extract_files(cleaned, msg.raw)
             voice_info = gw_media.extract_voice(cleaned, msg.raw)
@@ -911,11 +929,47 @@ class GatewayService(FeaturesMixin):
             self.handle_message(msg, prompt_for_claude)
         return True, ""
 
+    def _ack_received(self, inbound: InboundTransport, msg: GatewayMessage, cfg: dict[str, Any]) -> None:
+        """在用户的消息上贴「OK」表示已收到。"""
+        react = getattr(inbound, "add_reaction", None)
+        if react is not None:
+            self._react_async(react, msg.message_id, cfg.get("ack_emoji") or "")
+
+    def ack_other_group(self, conversation_id: str, message_id: str) -> None:
+        """其他群里派给我的需求：贴同样的表情。网关自己的群在收到时已经贴过。"""
+        cfg = self.get_config()
+        if not cfg.get("ack_other_groups") or not conversation_id or not message_id or conversation_id == cfg.get("group_id"):
+            return
+        self._react_async(DwsGroupPollInbound(conversation_id, dws_bin=cfg.get("dws_bin", "")).add_reaction, message_id, cfg.get("ack_emoji") or "")
+
+    def _react_async(self, react: Callable[[str, str], tuple[bool, str]], message_id: str, emoji: str) -> None:
+        """放后台做，失败只记历史，不影响任务处理。"""
+        if not emoji:
+            return
+
+        def _go() -> None:
+            err = self.tasks.ack(message_id, lambda: react(message_id, emoji))
+            if err:
+                self.store.append_history("ack_error", message_id=message_id, error=err[:200])
+
+        threading.Thread(target=_go, name="gw-ack", daemon=True).start()
+
     def handle_message(self, msg: GatewayMessage, text: str) -> None:
         cfg = self.get_config()
+        if self.tasks.taken_over(msg.message_id):  # 网关关着的时候发的，监控会话已经接走
+            self.store.append_history("claim_yield", to="monitor", preview=text[:60])
+            return
         cmd = router.parse_command(text)
         if cmd is not None:
             self._handle_command(cmd, msg, cfg)
+            return
+
+        # 决策答复带着自己的编号，最先认，绝不能漏进分诊当成新任务
+        if self._handle_decision_reply(text, msg, cfg):
+            return
+
+        # 引用监控会话推的进度来回复：归监控会话，也不能被「可以」这类审批口令截走
+        if not router.is_claude_slash_command(text) and self._handle_progress_quote(text, msg, cfg):
             return
 
         # 优先检查引用消息或显式 #gw-xxxx 标签
@@ -945,9 +999,13 @@ class GatewayService(FeaturesMixin):
         # 未开启智能分配：沿用单目录多轮对话
         session_id = str(ref.get("session_id") or "") if ref else ""
         cwd = str(ref.get("cwd") or "") if ref else ""
+        real = self._turn_cwd(cwd, cfg)
+        if not self._claim_begin(self.registry.find_by_path(real), real, msg, text, cfg=cfg):
+            return
         threading.Thread(
             target=self._run_chat_turn,
             args=(text, msg, cfg, session_id, cwd),
+            kwargs={"claimed": True},
             daemon=True,
         ).start()
 
@@ -1065,23 +1123,34 @@ class GatewayService(FeaturesMixin):
             decision["meta"] = {**(decision.get("meta") or {}), "source": src}
         self._launch_turn(decision, msg, cfg, text)
 
-    def _launch_turn(self, decision: dict[str, Any], msg: GatewayMessage, cfg: dict[str, Any], text: str) -> None:
+    def _launch_turn(self, decision: dict[str, Any], msg: GatewayMessage, cfg: dict[str, Any], text: str) -> bool:
+        """返回 False 表示让给别人做了。"""
         p = decision.get("project")
         if p is not None:  # 排队的也先标上归属：后面的消息要靠它认对话脉络
             self.store.tag_message(msg.message_id, p.path, p.name)
             for mid in [decision.get("orig_msg_id")] + list(decision.get("extra_msg_ids") or []):
                 if mid:
                     self.store.tag_message(str(mid), p.path, p.name)
+        meta = dict(decision.get("meta") or {})
+        refs = self._claim_refs(msg, *(meta.get("refs") or []), decision.get("orig_msg_id"), *(decision.get("extra_msg_ids") or []))
+        meta["refs"] = refs  # 重启续接时靠它认回是哪几条消息
+        decision = {**decision, "meta": meta}
+        cwd, body = self._turn_cwd(decision.get("cwd") or "", cfg), decision.get("text") or text
+        if not self._claim_begin(p, cwd, msg, body, refs=refs, meta=meta, cfg=cfg):
+            self._fanout_done(str(meta.get("fanout") or ""), cwd, True, "已转给正在做的会话")
+            return False
         if self._maybe_queue(decision, msg, cfg, text):
-            return
+            self._claim_end(cwd)
+            return True
         # 执行放到独立线程：路由队列只负责按顺序判定，不被某个项目的长任务卡住
         threading.Thread(
             target=self._run_chat_turn,
             args=(decision.get("text") or text, msg, cfg, "", decision.get("cwd") or ""),
-            kwargs={"project": p, "route_note": decision.get("note") or "", "meta": decision.get("meta") or None},
+            kwargs={"project": p, "route_note": decision.get("note") or "", "meta": meta, "claimed": True},
             name="gw-turn",
             daemon=True,
         ).start()
+        return True
 
     def _live_pending(self) -> dict[str, Any] | None:
         pending = self.store.get_route_pending()
@@ -1118,7 +1187,9 @@ class GatewayService(FeaturesMixin):
             if not held or held["id"] != hid:
                 return
             self._held_media = None
-            decision = self._route_media_only(held["text"], held["cfg"], held["hold"], held["msg_ids"])
+            decision = self._route_media_only(held["text"], held["msg"], held["cfg"], held["hold"], held["msg_ids"])
+            if decision is None:
+                return
             decision["extra_msg_ids"] = held["msg_ids"][:-1]
             self._absorb_pending(decision)
         self._launch_turn(decision, held["msg"], held["cfg"], held["text"])
@@ -1151,8 +1222,11 @@ class GatewayService(FeaturesMixin):
             return self._assign(text, cfg, msg_ids, retry=False)
         return a
 
-    def _route_media_only(self, text: str, cfg: dict[str, Any], hold: float, msg_ids: list[str] | None = None) -> dict[str, Any]:
-        """只有图片、没等到文字：先看图里是哪个项目，看不出来再跟随最近聊的项目，绝不丢弃。"""
+    def _route_media_only(
+        self, text: str, msg: GatewayMessage, cfg: dict[str, Any], hold: float, msg_ids: list[str] | None = None
+    ) -> dict[str, Any] | None:
+        """只有图片、没等到文字：先看图里是哪个项目，看不出来再跟随最近聊的项目，都没有就问，绝不丢弃。返回 None 表示已发问。"""
+        a: Assignment | None = None
         if gw_media.split_local_images(text)[1] and not self.store.get_pinned():
             a = self._assign(text, cfg, msg_ids)
             if a.project is not None and a.confidence >= 0.7:
@@ -1160,6 +1234,21 @@ class GatewayService(FeaturesMixin):
         p, age = self._sticky(cfg)
         if age is None or age > hold + float(cfg.get("route_sticky_sec") or 600):
             p = None
+        if p is None and a is not None and not a.general:
+            # AI 没认出来（或当时不可用）：塞给通用助手等于瞎派，列出最近聊过的项目来问
+            options: list[Project] = []
+            recent = [self.registry.find_by_path(str(r["cwd"])) for r in reversed(self.store.route_recent()) if r.get("cwd")]
+            for c in [a.project, *a.candidates, *recent]:
+                if c is not None and all(c.path != o.path for o in options):
+                    options.append(c)
+            reply_to = msg.message_id if cfg.get("sender_mode") == "dws_user" else ""
+            pending = self._live_pending()
+            if pending:
+                self._merge_into_pending(pending, text, msg, options[:4], reply_to)
+                return None
+            if options:
+                self._ask_route(text, options[:4], a, msg, reply_to, msg_ids)
+                return None
         return self._dispatch_decision(p, text, "跟随上一条消息（仅图片/文件）" if p else "")
 
     def _dispatch_decision(self, project: Project | None, text: str, note: str) -> dict[str, Any]:
@@ -1249,7 +1338,7 @@ class GatewayService(FeaturesMixin):
             # 刚聊过某个项目也不直接塞过去：截图很可能属于接下来要说的另一件事
             hold = float(cfg.get("route_media_hold_sec") or 0)
             if hold <= 0:
-                return self._route_media_only(text, cfg, 0.0, [msg.message_id])
+                return self._route_media_only(text, msg, cfg, 0.0, [msg.message_id])
             hid = _new_tag()
             self._held_media = {"id": hid, "hold": hold, "text": text, "msg_ids": [msg.message_id], "msg": msg, "cfg": cfg}
             t = threading.Timer(hold, lambda: self._enqueue_route(("flush_media", hid)))
@@ -1347,7 +1436,7 @@ class GatewayService(FeaturesMixin):
             reply_to=reply_to,
         )
 
-    def _ask_route(self, text: str, options: list[Project], a: Assignment, msg: GatewayMessage, reply_to: str) -> None:
+    def _ask_route(self, text: str, options: list[Project], a: Assignment, msg: GatewayMessage, reply_to: str, msg_ids: list[str] | None = None) -> None:
         self.store.bump_route_stat("asked")
         tag = _new_tag()
         nums = ["1️⃣", "2️⃣", "3️⃣", "4️⃣"]
@@ -1366,7 +1455,7 @@ class GatewayService(FeaturesMixin):
                 "names": [p.name for p in options],
                 "ts": time.time(),
                 "msg_id": msg.message_id,
-                "msg_ids": [msg.message_id],
+                "msg_ids": list(msg_ids or [msg.message_id]),
                 "ai_guess": a.label,
             }
         )
@@ -1409,13 +1498,34 @@ class GatewayService(FeaturesMixin):
             return
         self.store.add_route_example(text, project)
 
+    def _reassign_from_scope(self, text: str, scope: str, msg: GatewayMessage, cfg: dict[str, Any]) -> bool:
+        """在控制台某个会话窗口里说「上面的截图是 X 的任务」：把这个窗口最近一条消息改派给 X，而不是继续在错的会话里做。"""
+        name = router.match_reassign(text)
+        target = self._resolve_project(name) if name else None
+        scope_cwd = "" if scope == "__general__" else scope
+        if target is None or target.path == scope_cwd:
+            return False
+        last = next((r for r in reversed(self.store.route_recent()) if str(r.get("cwd") or "") == scope_cwd), None)
+        if not last or not last.get("text") or time.time() - float(last.get("ts") or 0) >= 1800:
+            return False
+
+        def _go() -> None:
+            with self._route_lock:
+                d = self._reassign(target, {"prompt": last["text"], "cwd": scope_cwd}, cfg, "")
+            if d:
+                self._launch_turn(d, msg, cfg, text)
+
+        threading.Thread(target=_go, name="gw-reassign", daemon=True).start()
+        return True
+
     def _reassign(self, target: Project, ref: dict[str, Any] | None, cfg: dict[str, Any], reply_to: str) -> dict[str, Any] | None:
         """把派错的消息改派到 target：优先取被引用回复对应的原始消息，其次取最近一次路由的消息。"""
         original = ""
         wrong_cwd = ""
+        general_cwd = str(cfg.get("default_cwd") or os.getcwd())  # 派给通用助手的消息记的是空目录，实际跑在默认目录
         if ref and ref.get("prompt"):
             original = str(ref.get("prompt") or "")
-            wrong_cwd = str(ref.get("cwd") or "")
+            wrong_cwd = str(ref.get("cwd") or "") or general_cwd
         else:
             pending = self.store.get_route_pending()
             if pending:
@@ -1425,7 +1535,7 @@ class GatewayService(FeaturesMixin):
                 recent = self.store.route_recent()
                 if recent and time.time() - float(recent[-1].get("ts") or 0) < 1800:
                     original = str(recent[-1].get("text") or "")
-                    wrong_cwd = str(recent[-1].get("cwd") or "")
+                    wrong_cwd = str(recent[-1].get("cwd") or "") or general_cwd
         if not original:
             self.push("无法改派", "没找到要改派的消息：请**引用**那条回复再说「改派 项目名」。", reply_to=reply_to)
             return None
@@ -1437,7 +1547,7 @@ class GatewayService(FeaturesMixin):
             if busy:
                 self._close_slot(wrong_cwd)
                 wp = self.registry.find_by_path(wrong_cwd)
-                stopped = f"（已停止 **{wp.name if wp else wrong_cwd}** 上正在进行的处理）"
+                stopped = f"（已停止 **{wp.name if wp else ('通用助手' if wrong_cwd == general_cwd else wrong_cwd)}** 上正在进行的处理）"
         self._learn_route(original, target.name)
         self.store.bump_route_stat("reassigned")
         self.push("已改派", f"↪️ 已改派到 **{target.name}**{stopped}，并记住了这次纠正。", reply_to=reply_to)
@@ -1508,7 +1618,7 @@ class GatewayService(FeaturesMixin):
                 cfg=cfg,
                 active_session=self.store.get_active_session(),
                 tasks=self.store.list_tasks(20),
-                last_error=self._last_error,
+                last_error=self._poll_error or self._last_error,
                 usage=self.store.usage_summary(),
             )
             self.push("网关状态", st_md, reply_to=reply_to)
@@ -1569,7 +1679,7 @@ class GatewayService(FeaturesMixin):
                     d = self._reassign(p, ref, cfg, reply_to)
                 if d:
                     self.store.tag_message(msg.message_id, p.path, p.name)
-                    self._run_chat_turn(d["text"], msg, cfg, "", d["cwd"], project=d["project"], route_note=d["note"])
+                    self._launch_turn(d, msg, cfg, d["text"])
 
             threading.Thread(target=_go, name="gw-reassign", daemon=True).start()
             return
@@ -1747,6 +1857,7 @@ class GatewayService(FeaturesMixin):
             slot.in_flight = 1
             slot.turn = {
                 **slot.last_turn,
+                "prompt": add_prompt("", str(info.get("prompt") or "后台任务完成后自动继续")),
                 "id": "chat",
                 "cwd": key,
                 "project": slot.project,
@@ -1757,6 +1868,9 @@ class GatewayService(FeaturesMixin):
                 "started_at": _now_str(),
                 "status": "running",
             }
+            project = slot.project
+        if self._claim_begin(self.registry.find_by_path(key), key, self._group_msg(), f"{project} 后台任务有结果后继续", force=True):
+            self._claim_end(key)
 
     def _handle_live_background(self, key: str, tasks: list[str]) -> None:
         with self._live_lock:
@@ -1835,6 +1949,7 @@ class GatewayService(FeaturesMixin):
         return tag, head + text + misroute + footer + warn_note
 
     def _handle_live_result(self, key: str, res: ExecutionResult) -> None:
+        ended: dict[str, Any] | None = None
         with self._live_lock:
             slot = self._slots.get(key)
             if res.cost_usd is not None:
@@ -1883,8 +1998,10 @@ class GatewayService(FeaturesMixin):
                 if remaining == 0:
                     slot.hb_stop = None
                     slot.last_turn = {k: v for k, v in (slot.turn or {}).items() if k in ("title", "model", "effort", "permission_mode")}
-                    slot.turn = None
+                    ended, slot.turn = slot.turn, None
                 elif slot.turn is not None:
+                    if res.text.strip():  # 还有追加的话没做完：先记下这一段结论，最后一起进历史
+                        slot.turn["answers"] = [*(slot.turn.get("answers") or []), res.text.strip()]
                     slot.turn["stage"] = f"Claude 正在处理（剩余 {remaining} 条）…"
         if hb is not None:
             hb.set()
@@ -1894,6 +2011,8 @@ class GatewayService(FeaturesMixin):
         self._record_live_turn(key, spent, model, project)
 
         res = self._bounce_misrouted(key, res, infos, cfg, project)
+        self._record_job(ended, key, project, "done" if res.ok else "error", result=res.text or "", error=res.error,
+                         cost_usd=res.cost_usd, tokens=int((res.tokens or {}).get("total") or 0))
         label = f"【{project}】" if project else ""
         try:
             if not res.ok:
@@ -1908,6 +2027,7 @@ class GatewayService(FeaturesMixin):
             self._inflight_keep(key, keep if remaining else 0)
             if remaining == 0:
                 self._dequeue_next(key)
+            self._claim_settle(key)
 
     def _record_live_turn(self, key: str, res: ExecutionResult, model: str, project: str) -> None:
         if res.tokens or res.cost_usd is not None:
@@ -1936,7 +2056,7 @@ class GatewayService(FeaturesMixin):
             text = f"[以下消息由【{project}】会话转来，只处理属于本项目的部分]\n{text}"
         meta: dict[str, Any] = {}
         for e in live:
-            meta.update(e.get("meta") or {})
+            meta.update({**(e.get("meta") or {}), "refs": [*(meta.get("refs") or []), *((e.get("meta") or {}).get("refs") or [])]})
             e["meta"] = {}  # 需求闭环跟着消息走，由新会话负责回复
         decision = {**self._dispatch_decision(target, text, f"【{project}】会话退回"), "meta": {**meta, "bounced": True}}
         self.store.append_history("bounced", project=target.name, reason=f"{project} 会话退回", preview=text[:60])
@@ -1956,6 +2076,8 @@ class GatewayService(FeaturesMixin):
             slot.held_sec += res.duration_sec or 0.0
             if slot.turn is not None:
                 slot.turn["stage"] = slot.wait_stage()
+                if res.answers_user and res.text.strip():
+                    slot.turn["answers"] = [*(slot.turn.get("answers") or []), res.text.strip()]
             users = [x for x in slot.pending if not x.get("auto")]
             info = dict(users[min(res.consumed, len(users)) - 1]) if users else {}
             held = users[: res.consumed]
@@ -2000,15 +2122,19 @@ class GatewayService(FeaturesMixin):
             slot.in_flight = 0
             hb = slot.hb_stop
             slot.hb_stop = None
-            slot.turn = None
+            ended, slot.turn = slot.turn, None
             info = slot.pending[-1] if slot.pending else {}
             slot.pending.clear()
             project = slot.project
             self._slots.pop(key, None)
+        if had_flight:
+            failed = code not in (0, None)
+            self._record_job(ended, key, project, "error" if failed else "stopped", error=f"进程退出（code={code}）{stderr_tail[:240]}" if failed else "")
         if hb is not None:
             hb.set()
         if self._queues.get(key):
             self._dequeue_next(key)
+        self._claim_settle(key)
         if had_flight and code not in (0, None):
             detail = f"：{stderr_tail[:240]}" if stderr_tail else ""
             label = f"【{project}】" if project else ""
@@ -2034,7 +2160,22 @@ class GatewayService(FeaturesMixin):
         self.store.append_history("slot_evicted", cwd=victim)
         return True
 
-    def _run_chat_turn(
+    @staticmethod
+    def _turn_cwd(cwd: str, cfg: dict[str, Any]) -> str:
+        return cwd or cfg.get("default_cwd") or os.getcwd()
+
+    def _run_chat_turn(self, text: str, msg: GatewayMessage, cfg: dict[str, Any], forced_sid: str = "", forced_cwd: str = "",
+                       project: Project | None = None, *, claimed: bool = False, **kw: Any) -> None:
+        """claimed：调用方已经占过位。没占过的（控制台指定了会话）只登记、不让出。"""
+        cwd = self._turn_cwd(forced_cwd, cfg)
+        if not claimed and not self._claim_begin(project, cwd, msg, text, cfg=cfg, force=True):
+            return
+        try:
+            self._chat_turn(text, msg, cfg, forced_sid, forced_cwd, project, **kw)
+        finally:
+            self._claim_end(cwd)
+
+    def _chat_turn(
         self,
         text: str,
         msg: GatewayMessage,
@@ -2046,7 +2187,7 @@ class GatewayService(FeaturesMixin):
         meta: dict[str, Any] | None = None,
     ) -> None:
         reply_to = msg.message_id if cfg.get("sender_mode") == "dws_user" else ""
-        cwd = forced_cwd or cfg.get("default_cwd") or os.getcwd()
+        cwd = self._turn_cwd(forced_cwd, cfg)
         meta = dict(meta or {})
         if meta.get("source") and "[这是来自钉钉群的需求" not in text:
             text = text + CLOSE_LOOP_HINT.format(src=f"来源消息 {meta['source']}")
@@ -2077,6 +2218,8 @@ class GatewayService(FeaturesMixin):
                     cwd=cwd, model=model, effort=effort, tool_mode=tool_mode, permission_mode=perm_mode
                 ):
                     old = slot.session
+                    if slot.in_flight > 0:  # 换了模型 / 权限要重开进程，正在做的那轮到此为止
+                        self._record_job(slot.turn, key, slot.project, "stopped")
                     slot.session = None
                     slot.in_flight = 0
                     slot.pending.clear()
@@ -2175,6 +2318,8 @@ class GatewayService(FeaturesMixin):
                     "cwd": key,
                     "project": pname,
                     "title": short_title,
+                    "prompt": add_prompt(str((slot.turn or {}).get("prompt") or "") if injected else "", text),
+                    "answers": list((slot.turn or {}).get("answers") or []) if injected else [],
                     "stage": stage,
                     "steps": list((slot.turn or {}).get("steps") or []) if injected else [],
                     "notes": list((slot.turn or {}).get("notes") or []) if injected else [],
@@ -2236,9 +2381,12 @@ class GatewayService(FeaturesMixin):
             stage = "正在执行 Claude 命令…" if is_slash else "Claude 正在分析与执行…"
             started_ts = time.time()
             with self._state_lock:
-                self._active_turn = {
+                self._active_turn = turn = {
                     "id": "chat",
+                    "cwd": cwd,
+                    "project": pname,
                     "title": short_title,
+                    "prompt": add_prompt("", text),
                     "stage": stage,
                     "started_ts": started_ts,
                     "started_at": _now_str(),
@@ -2300,6 +2448,8 @@ class GatewayService(FeaturesMixin):
                 turns = int((sess or {}).get("turns") or 0) + 1 if sess and sess.get("session_id") == res.session_id else 1
                 self.store.set_session(res.session_id, cwd, model, turns=turns, project=pname)
 
+        self._record_job(turn, cwd, pname, "done" if res.ok else "stopped" if res.status == "cancelled" else "error", result=res.text or "",
+                         error=res.error, cost_usd=res.cost_usd, tokens=int((res.tokens or {}).get("total") or 0))
         label = f"【{pname}】" if pname else ""
         if not res.ok:
             self.push(f"{label}Claude 对话出错", f"{label}执行失败：{res.error}", reply_to=reply_to, scope={"cwd": cwd, "project": pname})
@@ -2369,7 +2519,7 @@ class GatewayService(FeaturesMixin):
         )
         threading.Thread(
             target=self._exec_task_worker,
-            args=(tid, build_task_prompt(prompt, cwd), reply_to, cfg),
+            args=(tid, build_task_prompt(prompt, cwd), reply_to, cfg, msg),
             daemon=True,
         ).start()
         return tid
@@ -2406,11 +2556,23 @@ class GatewayService(FeaturesMixin):
         )
         threading.Thread(
             target=self._exec_task_worker,
-            args=(tid, text, reply_to, cfg),
+            args=(tid, text, reply_to, cfg, msg),
             daemon=True,
         ).start()
 
-    def _exec_task_worker(self, tid: str, prompt: str, reply_to: str, cfg: dict[str, Any]) -> None:
+    def _exec_task_worker(self, tid: str, prompt: str, reply_to: str, cfg: dict[str, Any], msg: GatewayMessage | None = None) -> None:
+        """斜杠命令开的后台任务固定归网关：只登记，不让出。"""
+        task = self.store.get_task(tid) or {}
+        cwd = self._turn_cwd(str(task.get("cwd") or ""), cfg)
+        if not self._claim_begin(self.registry.find_by_path(cwd), cwd, msg or self._group_msg(), str(task.get("prompt") or prompt), cfg=cfg, force=True):
+            return
+        try:
+            self._exec_task(tid, prompt, reply_to, cfg)
+            self._claim_result[cwd] = str((self.store.get_task(tid) or {}).get("status") or "failed")
+        finally:
+            self._claim_end(cwd)
+
+    def _exec_task(self, tid: str, prompt: str, reply_to: str, cfg: dict[str, Any]) -> None:
         with self._task_sem:
             task = self.store.get_task(tid)
             if not task:
@@ -2634,7 +2796,9 @@ class GatewayService(FeaturesMixin):
         with self._state_lock:
             stats = {
                 "last_poll_at": self._last_poll_at,
-                "last_error": self._last_error,
+                "last_error": self._poll_error or self._last_error,
+                # 偶发一次会自动重试，连着几次收不到消息才值得提示
+                "listen_error": self._poll_error if self._fail_count >= _LISTEN_ERROR_AFTER else "",
                 "handled_count": self._handled_count,
                 "sent_count": self._sent_count,
             }

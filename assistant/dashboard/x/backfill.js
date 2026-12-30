@@ -72,6 +72,10 @@
   }
 
   // ---------- 文字 ----------
+  function hostText(hours) {
+    return "最近 " + hours + " 小时以内的空档，监听程序自己会补收（全补，不分档）。这里的自动补只管更早的那段；手动看清单、勾选不受影响。";
+  }
+
   function lastText(last, looked) {
     if (!last) return looked ? "" : "还没有补过。";
     var head = "上一次（" + (last.t || "") + "，" + (MODE_NAMES[last.mode] || "补") + "）：";
@@ -199,6 +203,7 @@
     if (!st.alive) lines.push(el("div", { cls: "x-set-err", text: "监听程序没有在跑，现在补不了。" }));
     var lt = lastText(st.last, st.looked);
     if (lt) lines.push(el("div", { cls: "x-bf-last", text: lt }));
+    if (st.host_fill_hours > 0) lines.push(el("div", { cls: "x-note", text: hostText(st.host_fill_hours) }));
     var lk = lookedText(st.looked);
     if (lk) lines.push(el("div", { cls: "x-set-err", text: lk }));
     ((st.last && st.last.notes) || []).concat((st.looked && st.looked.notes) || []).slice(0, 4).forEach(function (n) {
@@ -225,5 +230,5 @@
     return S.root;
   }
 
-  X.backfill = { panel: panel, refresh: refresh, lastText: lastText, rowText: rowText, groupsOf: groupsOf };
+  X.backfill = { panel: panel, refresh: refresh, lastText: lastText, hostText: hostText, rowText: rowText, groupsOf: groupsOf };
 })();

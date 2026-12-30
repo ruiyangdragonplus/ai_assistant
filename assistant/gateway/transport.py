@@ -62,6 +62,32 @@ class OutboundTransport(Protocol):
         ...
 
 
+_NET_ERR_RE = re.compile(
+    r"\bEOF\b|timed? ?out|deadline exceeded|connection (?:reset|refused|closed)|no such host|network is unreachable|TLS handshake|ENOTFOUND|ECONN", re.I
+)
+
+
+def brief_error(raw: str) -> str:
+    """dws 失败时吐的是整段 JSON：换成一句人能看懂的话给界面显示。"""
+    s = str(raw or "").strip()
+    i = s.find("{")
+    if i < 0:
+        return s
+    try:
+        d, _end = json.JSONDecoder().raw_decode(s[i:])
+    except ValueError:
+        return s
+    e = d.get("error") if isinstance(d, dict) else None
+    if isinstance(e, str):
+        return e.strip() or s
+    if not isinstance(e, dict):
+        return s
+    why = next((str(e[k]).strip() for k in ("message", "cause", "reason", "hint") if e.get(k)), "")
+    if _NET_ERR_RE.search(f"{why} {e.get('cause') or ''}"):
+        return "连接钉钉失败（网络波动）"
+    return why or s
+
+
 def parse_timestamp(value: Any) -> tuple[float, str]:
     if value is None or value == "":
         return 0.0, ""
@@ -266,9 +292,42 @@ class DwsGroupPollInbound:
             return False, [], f"轮询群消息异常：{str(ex)[:240]}"
         if p.returncode != 0 or js.get("error"):
             err = js.get("error") or p.stderr or "dws 调用失败"
-            msg = err.get("message") if isinstance(err, dict) else str(err)
-            return False, [], msg.strip()[:300]
+            msg = json.dumps({"error": err}, ensure_ascii=False) if isinstance(err, dict) else str(err)
+            return False, [], brief_error(msg)[:300]
         return True, parse_dws_messages(js, default_group_id=self.group_id), ""
+
+    def add_reaction(self, message_id: str, emoji: str) -> tuple[bool, str]:
+        """在群消息上贴一个表情回应（以当前 dws 登录用户的身份）。"""
+        exe = compat.find_executable(self.dws_bin or "dws")
+        if not exe:
+            return False, "未检测到 dws CLI"
+        try:
+            p = compat.run_utf8(
+                [
+                    exe,
+                    "chat",
+                    "message",
+                    "add-emoji",
+                    "--conversation-id",
+                    self.group_id,
+                    "--message-id",
+                    message_id,
+                    "--emoji",
+                    emoji,
+                    "-y",
+                    "-f",
+                    "json",
+                ],
+                timeout=30,
+            )
+            js = json.loads(p.stdout or "{}")
+        except Exception as ex:
+            return False, f"贴表情异常：{str(ex)[:200]}"
+        if p.returncode != 0 or js.get("error") or js.get("success") is not True:
+            err = js.get("error") or js.get("errorMsg") or p.stderr or "dws 贴表情失败"
+            msg = json.dumps({"error": err}, ensure_ascii=False) if isinstance(err, dict) else str(err)
+            return False, brief_error(msg)[:240]
+        return True, ""
 
 
 class WebhookOutbound:
@@ -423,8 +482,8 @@ class DwsUserOutbound:
                 return OutboundResult(ok=False, sent_count=sent, message_ids=mids, error=f"dws 发送异常：{str(ex)[:200]}")
             if p.returncode != 0 or js.get("error"):
                 err = js.get("error") or p.stderr or "dws 发送失败"
-                msg = err.get("message") if isinstance(err, dict) else str(err)
-                return OutboundResult(ok=False, sent_count=sent, message_ids=mids, error=msg.strip()[:240])
+                msg = json.dumps({"error": err}, ensure_ascii=False) if isinstance(err, dict) else str(err)
+                return OutboundResult(ok=False, sent_count=sent, message_ids=mids, error=brief_error(msg)[:240])
             data = js.get("data") if isinstance(js.get("data"), dict) else js
             mid = str(data.get("messageId") or data.get("openMessageId") or "").strip()
             if mid:

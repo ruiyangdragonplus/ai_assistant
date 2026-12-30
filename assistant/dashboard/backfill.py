@@ -34,6 +34,7 @@ MARGIN_MIN = 10             # 空档往前多留这么多分钟
 ALIVE_EVERY_S = 60          # 多久记一次「我还活着」
 SLEEP_JUMP_S = 600          # 主循环两圈之间隔了这么久，说明电脑休眠过
 ALIVE_FRESH_S = 180         # 「我还活着」在这么久以内，面板就认为监听程序在跑
+HOST_OVERLAP_MIN = 30       # 监听程序自己会补收的那段和这里自动补的那段，接头处多重叠这么久，靠消息标识去重
 LIST_TIMEOUT_S = 120        # 列会话一次最多等多久
 READ_TIMEOUT_S = 60         # 读一个会话最多等多久
 OFF_MSG = "补消息没有开启"
@@ -58,7 +59,8 @@ def register():
     conf.define("backfill.far_days", 14, scope="personal", label="更早的最多往回到第几天", check=_between(0, 90),
                 help="比上面更早的那段只补 @ 我的和单聊。填得不比上面大就是不补更早的。")
     conf.define("backfill.scope", 4, scope="personal", label="自动补到第几档", check=_between(1, 4),
-                help="1 单聊；2 再加上有人 @ 我的群；3 再加上我负责的项目的群；4 全补。")
+                help="1 单聊；2 再加上有人 @ 我的群；3 再加上我负责的项目的群；4 全补。"
+                     "监听程序自己会补收的那段（刚断开不久的）不归这里管，那一段它全补。")
     conf.define("backfill.min_gap_min", 5, scope="personal", label="空档短于几分钟不补", check=_at_least(1))
     conf.define("backfill.recheck_min", 0, scope="personal", label="开着时每隔几分钟对一次账", check=_at_least(0),
                 help="补订阅漏掉的。填 0 表示不对账。")
@@ -612,12 +614,20 @@ class Runner:
         return {"dws": self.deps.get("dws") or default_dws, "cfg": self.cfg, "my_names": self.my_names,
                 "classify": self.mon.classify, "events_file": self.mon.EVENTS_FILE, "now": self.now}
 
+    def _host_fill(self):
+        """监听程序自己会补收多久以内的空档（秒）。它没有这个本事就是 0。"""
+        try:
+            sec = int(getattr(self.mon, "FILL_MAX_SEC", 0) or 0)
+        except (TypeError, ValueError):
+            sec = 0
+        return sec if sec > 0 and callable(getattr(self.mon, "fetch_history", None)) else 0
+
     def _beat(self, force=False):
         t = self.clock()
         if force or t - self.alive_at >= ALIVE_EVERY_S:
             self.alive_at = t
             try:
-                store.save_json(_p("alive.json"), {"t": _str(self.now())})
+                store.save_json(_p("alive.json"), {"t": _str(self.now()), "host_fill_sec": self._host_fill()})
             except OSError:
                 pass
 
@@ -864,6 +874,13 @@ class Runner:
         if not win["near"]:
             self._log("不用补：" + win["why"])
             return
+        host = self._host_fill()
+        if host:                                  # 监听程序自己会补收的那段让给它，这里只管更早的
+            cut = now - timedelta(seconds=host) + timedelta(minutes=HOST_OVERLAP_MIN)
+            if win["near"][0] >= cut:
+                self._log("不用补：这段空档监听程序自己会补收")
+                return
+            win["near"] = (win["near"][0], min(win["near"][1], cut))
         self._log(f"从 {_str(win['near'][0])} 补到现在" + ("，三天以前的只补找我的" if win["far"] else ""))
         self._spawn({"mode": "auto", "dry": False, "win": win})
 
@@ -924,7 +941,10 @@ def status():
     st = store.load_json(_p("state.json"), {})
     lim = limits()
     st = st if isinstance(st, dict) else {}
-    return {"ok": True, "enabled": True, "alive": _alive(), "last": st.get("last"), "looked": st.get("looked"),
+    beat = store.load_json(_p("alive.json"), {})
+    host = beat.get("host_fill_sec") if isinstance(beat, dict) else 0
+    return {"ok": True, "enabled": True, "alive": _alive(), "host_fill_hours": round((host or 0) / 3600, 1),
+            "last": st.get("last"), "looked": st.get("looked"),
             "notice": st.get("notice"), "busy": _busy(), "waiting": os.path.exists(_p("request.json")),
             "max_days": lim["max_days"], "far_days": lim["far_days"], "tiers": {str(k): v for k, v in TIER_NAMES.items()}}
 
