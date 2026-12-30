@@ -2,6 +2,8 @@
 
 打包通知、Jenkins 构建参数里都没有版本号；ProjectSettings.asset 里是占位值（1.0.0），打包时才被 app_version.py 改写。
 所以按「构建号 → Jenkins 记录的提交 → 那个提交里的 app_version.py」来取，拿到的就是打进包里的版本。
+那个提交本机没有时，只把这一个文件读回来，不往项目仓库里下载任何东西：单独拉一个提交会把它和本机已有内容之间
+的全部差异下下来（久未拉取的大工程每次上 GB），而且下完没有分支指着它，下一个包来了又从头下一遍。
 商店上传没有单独的版本信息：取上传之前最近一次成功的 Release 包（上传任务传的就是它的产物）。
 
 查询要访问 Jenkins 和 git，放后台线程做；界面只读缓存，没查到就先不显示，下次刷新再补上。
@@ -10,7 +12,11 @@ import json
 import os
 import queue
 import re
+import shutil
+import stat
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -33,6 +39,9 @@ CODE_RE = re.compile(r"""^VERSION_CODE\s*=\s*['"]?(\d+)""", re.M)
 APP_BUILDER = "*/Assets/Scripts/Editor/AppBuilder.cs"
 BUILDER_RE = re.compile(r'public static string version = "([\w.]+)";.*?public static string versionCode = "(\d+)";', re.S)
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+GITHUB_RE = re.compile(r"github\.com[:/]([\w.-]+/[\w.-]+?)(?:\.git)?/?$")
+API_TIMEOUT, SCRATCH_TIMEOUT = 30, 120
+SCRATCH_STALE_SEC = 3600    # 上次被强行结束、没删掉的临时仓库，过这么久再清
 
 lock = threading.Lock()
 _cache = None
@@ -40,6 +49,7 @@ _next_try, _pending = {}, set()
 _queue = queue.Queue()
 _worker = None
 _repo_of = lambda project: ""
+_missed = {}                # 远端也没读到版本号的提交 → 什么时候再试
 
 
 def init(repo_of):
@@ -66,17 +76,91 @@ def _git(args, repo, timeout=60):
     return p.returncode == 0, p.stdout.decode("utf-8", "replace")
 
 
+def _from_api(slug, sha):
+    """GitHub 接口直接读文件，每个文件几 KB。没装 gh、没登录、没权限都当读不到"""
+    for f in VERSION_FILES:
+        try:
+            p = subprocess.run(["gh", "api", f"repos/{slug}/contents/{f}?ref={sha}", "-H", "Accept: application/vnd.github.raw"],
+                               capture_output=True, timeout=API_TIMEOUT, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            return
+        if p.returncode == 0:
+            yield p.stdout.decode("utf-8", "replace")
+
+
+def _rmtree(path):
+    """git 的对象文件是只读的，Windows 上要先去掉只读才删得掉"""
+    def force(fn, p, _exc):
+        try:
+            os.chmod(p, stat.S_IWRITE)
+            fn(p)
+        except OSError:
+            pass
+    shutil.rmtree(path, **{"onexc" if sys.version_info >= (3, 12) else "onerror": force})
+
+
+def _from_scratch(url, sha, seen):
+    """在助手自己的临时空仓库里只取这一个提交的目录结构，再按需取文件；用完就删。取到了提交就记进 seen"""
+    base = os.path.join(os.path.dirname(CACHE_FILE), "buildver-tmp")
+    os.makedirs(base, exist_ok=True)
+    for name in os.listdir(base):
+        old = os.path.join(base, name)
+        if time.time() - os.path.getmtime(old) > SCRATCH_STALE_SEC:
+            _rmtree(old)
+    tmp = tempfile.mkdtemp(dir=base)
+    try:
+        setup = (["init", "--quiet", "--bare", "."], ["remote", "add", "origin", url],
+                 ["config", "remote.origin.promisor", "true"], ["config", "remote.origin.partialclonefilter", "blob:none"])
+        if not all(_git(a, tmp)[0] for a in setup):
+            return
+        if not _git(["fetch", "--quiet", "--depth=1", "--filter=blob:none", "--no-tags", "--no-recurse-submodules",
+                     "--no-write-fetch-head", "origin", sha], tmp, SCRATCH_TIMEOUT)[0]:
+            return
+        seen.append(sha)
+        for f in VERSION_FILES:
+            ok, text = _git(["show", f"{sha}:{f}"], tmp)
+            if ok:
+                yield text
+    except subprocess.SubprocessError:
+        return
+    finally:
+        _rmtree(tmp)
+
+
+def _remote_texts(repo, sha, seen):
+    ok, url = _git(["config", "--get", "remote.origin.url"], repo)
+    url = url.strip()
+    if not ok or not url:
+        return
+    m = GITHUB_RE.search(url)
+    if m:
+        for text in _from_api(m.group(1), sha):
+            seen.append(sha)
+            yield text
+    yield from _from_scratch(url, sha, seen)
+
+
 def version_at(repo, sha, platform, job):
-    """读某个提交里的版本号；提交本机还没有就只把它拉下来（不动分支、工作区和 FETCH_HEAD）"""
+    """读某个提交里的版本号。本机有这个提交就本地读；没有就只把版本号文件读回来，不往项目仓库里写任何东西"""
     if not repo or not os.path.isdir(repo) or not SHA_RE.match(sha or ""):
         return None
-    if not _git(["cat-file", "-e", sha + "^{commit}"], repo)[0]:
-        _git(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "origin", sha], repo, 180)
-    for f in VERSION_FILES:
-        ok, text = _git(["show", f"{sha}:{f}"], repo)
-        got = parse_version(text, platform, job) if ok else None
+    seen = []
+    if _git(["cat-file", "-e", sha + "^{commit}"], repo)[0]:
+        texts = (text for ok, text in (_git(["show", f"{sha}:{f}"], repo) for f in VERSION_FILES) if ok)
+    elif time.time() < _missed.get(sha, 0):
+        return None
+    else:
+        texts = _remote_texts(repo, sha, seen)
+    for text in texts:
+        got = parse_version(text, platform, job)
         if got:
+            texts.close()
+            _missed.pop(sha, None)
             return got
+    if seen:
+        _missed[sha] = time.time() + GONE_RETRY_SEC       # 远端看到了这个提交，但里面没有版本号：一天内不再为它联网
+        for k in list(_missed)[:-CACHE_MAX]:
+            del _missed[k]
     return None
 
 
